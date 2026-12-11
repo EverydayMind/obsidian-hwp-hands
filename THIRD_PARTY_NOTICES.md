@@ -1214,6 +1214,17 @@ IeumOffice is not affiliated with, sponsored by or endorsed by Mainfunc, Inc.
 The names GenOffice and Genspark and their logos belong to their owners and
 are used here only to identify the original work.
 
+HWP Hands modifications
+
+HWP Hands (obsidian-hwp-hands) adapts parts of the IeumOffice HWP editor under
+the Apache License 2.0 and has changed them for its own structure: the HWP 5
+container and tab-width, section-tail code (src/hwp5-file.ts, src/tab-widths.ts,
+src/section-tails.ts, from IeumOffice 98da0d6) and the saved-file preview code
+(src/preview-parts.ts, src/preview-text.ts and the savePreview engine method,
+from IeumOffice 1a1395488, the preview text and first-page picture a save
+writes into PrvText and PrvImage). The adapted files carry the source commit
+in their first line. IeumOffice's test files are not part of this repository.
+
 Hangul (HWP) document format
 
 The HWP/HWPX editor is built on rhwp (https://github.com/edwardkim/rhwp,

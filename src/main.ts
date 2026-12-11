@@ -54,6 +54,7 @@ function managerOptions(settings: HwpHandsSettings): ManagerOptions {
 /** Short human label for the long-running engine calls; anything else is a generic document operation. */
 function engineOperationLabel(method: string): string {
   if (method === 'export' || method === 'exportWithReport') return L({ ko: '저장·내보내기', en: "saving/exporting" });
+  if (method === 'savePreview') return L({ ko: '저장 미리보기 만들기', en: "making the saved preview" });
   if (method === 'page' || method === 'canvasPage' || method === 'pages' || method === 'layout') return L({ ko: '화면 그리기', en: "rendering" });
   if (method === 'search' || method === 'searchDocument') return L({ ko: '찾기', en: "searching" });
   if (method === 'execute') return L({ ko: '편집 적용', en: "applying edits" });

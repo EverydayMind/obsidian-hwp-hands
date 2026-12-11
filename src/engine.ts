@@ -21,6 +21,7 @@ import { HwpHandsError } from './api';
 import { hitTestPage, layoutSelectionRects } from './page-hit-test';
 import { normalizeHeaderFooterCharacterRuns } from './header-footer-preservation';
 import { parseNoteInfo } from './note-json';
+import { previewText } from './preview-text';
 import { REWRITE_DIFF_VERSION, rewriteDiff, rewriteHunks, rewriteShapeRuns, type RewriteShapeRun } from './agent/rewrite-diff';
 
 const MAX_PASTE_HTML_BYTES = 1_048_576;
@@ -132,6 +133,12 @@ export async function initializeEngine(readWasm: () => Promise<Uint8Array>): Pro
   if (!initialization) initialization = (async () => { await init({ module_or_path: await readWasm() }); })().catch(error => { initialization = undefined; throw error; });
   return initialization;
 }
+
+/** The saved preview picture: Hangul's is 724 × 1024 for A4; the canvas and the PNG have these limits. */
+const PREVIEW_IMAGE_HEIGHT = 1024;
+const PREVIEW_IMAGE_MAX_WIDTH = 4096;
+const PREVIEW_IMAGE_MAX_PIXELS = 8_388_608;
+const PREVIEW_IMAGE_MAX_BYTES = 4 * 1024 * 1024;
 
 /** Internal adapter. No raw WASM object escapes through the public API. */
 export class RhwpEngine {
@@ -1659,6 +1666,71 @@ export class RhwpEngine {
       this.document.setFileName(previousFileName);
       this.currentFileName = previousFileName;
     }
+  }
+  /**
+   * The preview a saved file carries, made of the document as it is now: the first lines of its text and, when
+   * `image` is set, a PNG of the first page (null where it cannot be drawn: no canvas, no page, too large, an
+   * error). The page is drawn at the screen's defaults, with the saved name in header and footer file-name fields.
+   * Text that cannot be made is empty; an error never leaves an older preview in its place.
+   */
+  async savePreview(options: { fileName?: string; image: boolean }): Promise<{ text: string; png: Uint8Array | null }> {
+    const fileName = options?.fileName;
+    if (fileName !== undefined) text(fileName);
+    const previousFileName = this.currentFileName;
+    let preview = '';
+    let drawn: OffscreenCanvas | null = null;
+    // the name, the walk and the drawing are one synchronous stretch; only the encoding is waited for
+    if (fileName !== undefined) { this.document.setFileName(fileName); this.currentFileName = fileName; }
+    try {
+      try { preview = previewText(this.document); } catch { preview = ''; }
+      if (options?.image) drawn = this.drawPreviewPage();
+    } finally {
+      if (fileName !== undefined) { this.document.setFileName(previousFileName); this.currentFileName = previousFileName; }
+    }
+    return { text: preview, png: drawn ? await this.encodePreviewPage(drawn) : null };
+  }
+  /** The first page on a white canvas PREVIEW_IMAGE_HEIGHT pixels high, or null where it cannot be drawn. */
+  private drawPreviewPage(): OffscreenCanvas | null {
+    if (typeof OffscreenCanvas === 'undefined') return null;
+    let page: OffscreenCanvas | undefined;
+    try {
+      if (this.document.pageCount() < 1) return null;
+      const info = parsed<{ width: number; height: number }>(this.document.getPageInfo(0));
+      if (!(info.width > 0 && info.height > 0)) return null;
+      const scale = PREVIEW_IMAGE_HEIGHT / info.height;
+      const width = Math.max(1, Math.round(info.width * scale));
+      if (width > PREVIEW_IMAGE_MAX_WIDTH || width * PREVIEW_IMAGE_HEIGHT > PREVIEW_IMAGE_MAX_PIXELS) return null;
+      page = new OffscreenCanvas(1, 1);
+      this.document.setShowParagraphMarks(false);
+      this.document.setShowControlCodes(false);
+      this.document.setShowTransparentBorders(false);
+      this.document.setClipEnabled(true);
+      try { this.document.renderPageToOffscreenCanvas(0, page, scale); }
+      finally {
+        this.document.setShowParagraphMarks(false);
+        this.document.setShowControlCodes(false);
+        this.document.setShowTransparentBorders(false);
+        this.document.setClipEnabled(true);
+      }
+      if (!page.width || !page.height) return null;
+      const out = new OffscreenCanvas(width, PREVIEW_IMAGE_HEIGHT);
+      const pen = out.getContext('2d');
+      if (!pen) return null;
+      pen.fillStyle = '#ffffff';
+      pen.fillRect(0, 0, width, PREVIEW_IMAGE_HEIGHT);
+      // the engine may draw at a pixel ratio of its own: fit what it drew to the picture
+      pen.drawImage(page, 0, 0, width, PREVIEW_IMAGE_HEIGHT);
+      return out;
+    } catch { return null; }
+    finally { if (page) page.width = page.height = 1; }
+  }
+  private async encodePreviewPage(canvas: OffscreenCanvas): Promise<Uint8Array | null> {
+    try {
+      const png = new Uint8Array(await (await canvas.convertToBlob({ type: 'image/png' })).arrayBuffer());
+      const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+      return png.length > signature.length && png.length <= PREVIEW_IMAGE_MAX_BYTES && signature.every((byte, index) => png[index] === byte) ? png : null;
+    } catch { return null; }
+    finally { canvas.width = canvas.height = 1; }
   }
   private exportCurrent(format: Format): { bytes: Uint8Array; contentLoss: { count: number; losses: Json[] } } {
     const output = format === 'hwp' ? this.document.exportHwpWithReport() : this.document.exportHwpxWithReport();

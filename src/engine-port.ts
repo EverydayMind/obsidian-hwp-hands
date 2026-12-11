@@ -22,7 +22,7 @@ export interface EngineProvider {
 export const ENGINE_RPC_METHODS = [
   'free', 'snapshot', 'restore', 'discard', 'pages', 'canvasPage', 'pageOfPosition', 'pageTextSignature', 'paragraphPatch', 'metadata', 'fields', 'objects', 'controls', 'outline', 'allText',
   'paragraph', 'paragraphs', 'paragraphRange', 'tables', 'tableCoverage', 'tree', 'search', 'searchDocument', 'formatting', 'documentSnapshot', 'renderEquationPreview',
-  'preservationSnapshot', 'objectResource', 'selectNode', 'selectText', 'hitTest', 'caret', 'measureTabs', 'selectionRects', 'copy', 'moveCaret', 'navigateHeaderFooterPage', 'page', 'layout', 'export', 'exportWithReport', 'execute',
+  'preservationSnapshot', 'objectResource', 'selectNode', 'selectText', 'hitTest', 'caret', 'measureTabs', 'selectionRects', 'copy', 'moveCaret', 'navigateHeaderFooterPage', 'page', 'layout', 'export', 'exportWithReport', 'savePreview', 'execute',
 ] as const satisfies readonly (keyof EnginePort)[];
 
 export type EngineRpcMethod = typeof ENGINE_RPC_METHODS[number];

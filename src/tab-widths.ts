@@ -220,7 +220,7 @@ function writeHwpTabs(file: Uint8Array, measured: Map<string, TabMeasure>): Uint
 
 // ---- HWPX ----
 
-interface ZipEntry {
+export interface ZipEntry {
   name: string
   /** the central directory record */
   central: Buffer
@@ -247,7 +247,7 @@ const ENCRYPTED_ENTRY = 0x1
 const SECTION_PART = /^Contents\/section(\d+)\.xml$/
 
 /** The entries of a zip in the order of the file, or null for one this does not handle. */
-function zipEntries(zip: Buffer): { entries: ZipEntry[]; centralStart: number; rewritable: boolean } | null {
+export function zipEntries(zip: Buffer): { entries: ZipEntry[]; centralStart: number; rewritable: boolean } | null {
   let endAt = -1
   for (
     let at = zip.length - END_SIZE;
@@ -304,7 +304,7 @@ function zipEntries(zip: Buffer): { entries: ZipEntry[]; centralStart: number; r
   return { entries: ordered, centralStart, rewritable: commentLength === 0 && (!ordered.length || ordered[0].start === 0) }
 }
 
-function entryData(zip: Buffer, entry: ZipEntry): Buffer | null {
+export function entryData(zip: Buffer, entry: ZipEntry): Buffer | null {
   const raw = zip.subarray(entry.dataStart, entry.dataStart + entry.compressedSize)
   if (entry.method === STORED) return raw.length <= 128 * 1024 * 1024 ? Buffer.from(raw) : null
   if (entry.method === DEFLATED) return inflateRawSync(raw, { maxOutputLength: 128 * 1024 * 1024 })
@@ -312,7 +312,7 @@ function entryData(zip: Buffer, entry: ZipEntry): Buffer | null {
 }
 
 /** The zip with some entries' content replaced; every other entry's bytes are copied as they were. */
-function rewriteZip(
+export function rewriteZip(
   zip: Buffer,
   parts: { entries: ZipEntry[] },
   changed: Map<string, Buffer>,

@@ -14,6 +14,7 @@ import { PreparedSaveStore, canonicalSaveJson, type PreparedSave, type PreparedS
 import { prepareNewSave, executeNewSave, type NewSaveRequest } from './prepared-new-save';
 import { assertHwpSourceSafe, hwpSourceGuard, type HwpSourceGuard } from './hwp-source-guard';
 import { MAX_NEW_TABS, inspectNewTabs, writeTabWidths } from './tab-widths';
+import { choosePreview, type PreviewParts } from './preview-parts';
 import { restoreSectionTails, inspectSectionTails, type SectionTailsInspection } from './section-tails';
 
 export interface CleanupCandidate { path: string; kind: 'backup' | 'temporary'; bytes: number; modifiedAt: number; reason: string }
@@ -993,7 +994,7 @@ export class DocumentManager {
     if (target.revision !== undefined && target.revision !== s.revision) throw new HwpHandsError('REVISION_CONFLICT', L({ ko: '대상 주소가 오래되었습니다. 현재 문서 구조를 다시 조회하세요.', en: "The target address is stale. Query the current document structure again." }), { expectedTargetRevision: target.revision, actualRevision: s.revision });
   }
   private async probeSaveFormat(s: Session, format: Format): Promise<SaveFormatCapability> {
-    try { await this.readableExport(s.engine, pathWithFormat(s.path, format), this.options.maxFileBytes, s.sourceGuard, s.sectionTails); return { available: true }; }
+    try { await this.readableExport(s.engine, pathWithFormat(s.path, format), this.options.maxFileBytes, s.sourceGuard, s.sectionTails, 'probe'); return { available: true }; }
     catch (error) { return { available: false, reason: error instanceof Error ? error.message : String(error), errorCode: error instanceof HwpHandsError ? error.code : 'VERIFY_FAILED' }; }
   }
   private async probeSaveFormats(s: Session): Promise<Record<Format, SaveFormatCapability>> {
@@ -1423,7 +1424,7 @@ export class DocumentManager {
     return result.bytes;
   }
   /** User-file save gate: RHWP must be able to reopen and render the exported file. Fidelity is diagnostic only. */
-  private async readableExport(engine: EnginePort, destination: string, maxBytes: number, sourceGuard: HwpSourceGuard = 'clear', tails: SectionTailsInspection = { status: 'clear' }): Promise<{ bytes: Uint8Array; warnings: string[] }> {
+  private async readableExport(engine: EnginePort, destination: string, maxBytes: number, sourceGuard: HwpSourceGuard = 'clear', tails: SectionTailsInspection = { status: 'clear' }, preview: 'render' | 'probe' = 'render'): Promise<{ bytes: Uint8Array; warnings: string[] }> {
     assertHwpSourceSafe(sourceGuard);
     const format: Format = /\.hwpx$/i.test(destination) ? 'hwpx' : 'hwp';
     // RHWP can rebuild the raw control offsets incorrectly after editing a paragraph
@@ -1449,21 +1450,52 @@ export class DocumentManager {
     } else if (tails.status === 'available' && format === 'hwpx') compatibilityWarnings.push(L({ ko: 'HWP 바탕쪽·수식 캡션의 보존을 HWPX 변환에서 확인하지 못했습니다.', en: "Could not verify preservation of HWP master pages/equation captions during HWPX conversion." }));
     const inspectedTabs = inspectNewTabs(bytes, format), tabs = inspectedTabs ?? [], tabWarnings: string[] = [];
     if (!inspectedTabs) tabWarnings.push(L({ ko: '저장 결과의 탭 폭을 검사하지 못했습니다. 한글에서 간격을 확인하세요.', en: "Could not inspect saved tab widths. Check spacing in Hancom Hangul." }));
+    const reopenFailure = (error: unknown): HwpHandsError => {
+      const guidance = format === 'hwp'
+        ? L({ ko: ' 저장 대상에는 기록하지 않았습니다. HWPX로 다른 이름 저장하거나 PDF로 내보내기를 시도할 수 있습니다.', en: " Nothing was written to the save destination. Try Save As HWPX or exporting to PDF." })
+        : L({ ko: ' 저장 대상에는 기록하지 않았습니다.', en: " Nothing was written to the save destination." });
+      return new HwpHandsError('VERIFY_FAILED', LT({ ko: () => `내보낸 파일을 다시 열 수 없습니다: ${error instanceof Error ? error.message : String(error)}${guidance}`, en: () => `Cannot reopen exported file: ${error instanceof Error ? error.message : String(error)}${guidance}` }));
+    };
+    // New tabs: the bytes are opened once to measure them and the widths written in. The preview comes after this and
+    // after the section tails, which leave its streams and entries as they are, and the bytes that result are what is verified.
+    if (tabs.length) {
+      let measuring: EnginePort | undefined;
+      try {
+        measuring = await this.engineProvider.parse(bytes);
+        if (tabs.length === MAX_NEW_TABS) tabWarnings.push(LT({ ko: () => `탭 폭 검사는 최대 ${MAX_NEW_TABS}개까지 수행했습니다. 나머지 탭은 한글에서 확인하세요.`, en: () => `Tab width inspection covered at most ${MAX_NEW_TABS} tabs. Check remaining tabs in Hancom Hangul.` }));
+        let fixed: ReturnType<typeof writeTabWidths> | undefined;
+        try { fixed = writeTabWidths(bytes, format, await measuring.measureTabs(tabs)); } catch { /* leave unmeasured tabs in the engine output */ }
+        const remaining = fixed && fixed.bytes.byteLength <= maxBytes ? tabs.length - fixed.written : tabs.length;
+        if (remaining > 0) tabWarnings.push(LT({ ko: () => `새 탭 ${remaining}개의 폭을 확인하지 못해 엔진 출력 그대로 저장합니다. 한글에서 간격을 확인하세요.`, en: () => `Could not verify widths of ${remaining} new tabs; saving engine output unchanged. Check spacing in Hancom Hangul.` }));
+        if (fixed && fixed.written > 0 && fixed.bytes.byteLength <= maxBytes) bytes = fixed.bytes;
+      } catch (error) { throw reopenFailure(error); }
+      finally { await measuring?.free(); }
+    }
+    // The preview (first lines of text, first-page picture) is made of the document as it is now and put in place of the one the
+    // opened file carried. Making it never blocks a save (a failure leaves blank text or a blank picture, a cancel is passed on);
+    // a file that has the parts and cannot take new ones is not saved, for the old preview would carry deleted text.
+    let made: PreviewParts | null = null;
+    if (preview === 'render') {
+      try {
+        const output = await engine.savePreview({ fileName: fileNameFromPath(destination), image: true });
+        made = { text: typeof output?.text === 'string' ? output.text : '', png: output?.png && ArrayBuffer.isView(output.png) ? new Uint8Array(output.png.buffer, output.png.byteOffset, output.png.byteLength) : null };
+      } catch (error) {
+        if (error instanceof HwpHandsError && (error.code === 'CANCELLED' || error.code === 'CLOSED')) throw error;
+        made = { text: '', png: null };
+      }
+    }
+    const chosen = choosePreview(bytes, format, made, maxBytes);
+    if (chosen.status === 'failed' && chosen.unreadable) {
+      // bytes this module cannot read as a container: if the engine cannot open them either, that is the reason to give
+      let probe: EnginePort | undefined;
+      try { probe = await this.engineProvider.parse(bytes); } catch (error) { throw reopenFailure(error); } finally { await probe?.free(); }
+    }
+    if (chosen.status === 'failed') throw new HwpHandsError('VERIFY_FAILED', L({ ko: '파일의 미리보기(앞부분 글·첫 쪽 그림)를 새로 쓰지 못해 저장하지 않았습니다. 미리보기에 지운 글이 남을 수 있기 때문입니다. 편집 내용은 열린 문서와 복구 기록에 남아 있습니다. 다른 형식으로 저장하거나 PDF로 내보낼 수 있습니다.', en: "The file's preview (opening text and first-page picture) could not be replaced, so nothing was saved: the preview could still hold deleted text. Your edits remain in the open document and the recovery record. You can save in another format or export to PDF." }), { reason: chosen.reason });
+    if (chosen.status === 'too-large') throw new HwpHandsError('INVALID_ARGUMENT', L({ ko: '저장 결과가 설정된 최대 크기를 초과합니다.', en: "Saved result exceeds the configured maximum size." }));
+    bytes = chosen.bytes;
     let copy: EnginePort | undefined;
     try {
       copy = await this.engineProvider.parse(bytes);
-      if (tabs.length) {
-        if (tabs.length === MAX_NEW_TABS) tabWarnings.push(LT({ ko: () => `탭 폭 검사는 최대 ${MAX_NEW_TABS}개까지 수행했습니다. 나머지 탭은 한글에서 확인하세요.`, en: () => `Tab width inspection covered at most ${MAX_NEW_TABS} tabs. Check remaining tabs in Hancom Hangul.` }));
-        let fixed: ReturnType<typeof writeTabWidths> | undefined;
-        try { fixed = writeTabWidths(bytes, format, await copy.measureTabs(tabs)); } catch { /* leave unmeasured tabs in the engine output */ }
-        const remaining = fixed && fixed.bytes.byteLength <= maxBytes ? tabs.length - fixed.written : tabs.length;
-        if (remaining > 0) tabWarnings.push(LT({ ko: () => `새 탭 ${remaining}개의 폭을 확인하지 못해 엔진 출력 그대로 저장합니다. 한글에서 간격을 확인하세요.`, en: () => `Could not verify widths of ${remaining} new tabs; saving engine output unchanged. Check spacing in Hancom Hangul.` }));
-        if (fixed && fixed.written > 0 && fixed.bytes.byteLength <= maxBytes) {
-          bytes = fixed.bytes;
-          await copy.free(); copy = undefined;
-          copy = await this.engineProvider.parse(bytes);
-        }
-      }
       if (multipleFields.length) {
         const reopened = await copy.fields();
         const signature = (field: Field) => [field.fieldType ?? null, field.name, field.value, field.startCharIdx ?? null, field.endCharIdx ?? null];
@@ -1480,10 +1512,7 @@ export class DocumentManager {
         || !Number.isFinite(page.height) || page.height <= 0) throw new Error(L({ ko: '내보낸 파일의 첫 페이지 렌더가 유효하지 않습니다.', en: "The exported file's first-page rendering is invalid." }));
     } catch (error) {
       if (error instanceof HwpHandsError && error.code === 'CONTENT_LOSS') throw error;
-      const guidance = format === 'hwp'
-        ? L({ ko: ' 저장 대상에는 기록하지 않았습니다. HWPX로 다른 이름 저장하거나 PDF로 내보내기를 시도할 수 있습니다.', en: " Nothing was written to the save destination. Try Save As HWPX or exporting to PDF." })
-        : L({ ko: ' 저장 대상에는 기록하지 않았습니다.', en: " Nothing was written to the save destination." });
-      throw new HwpHandsError('VERIFY_FAILED', LT({ ko: () => `내보낸 파일을 다시 열 수 없습니다: ${error instanceof Error ? error.message : String(error)}${guidance}`, en: () => `Cannot reopen exported file: ${error instanceof Error ? error.message : String(error)}${guidance}` }));
+      throw reopenFailure(error);
     } finally { await copy?.free(); }
     return { bytes, warnings: [...compatibilityWarnings, ...tabWarnings, ...(contentLoss.count > 0
       ? [LT({ ko: () => `RHWP가 저장 시 내용 손실 ${contentLoss.count}건을 보고했습니다: ${JSON.stringify(contentLoss.losses)}`, en: () => `RHWP reported ${contentLoss.count} content loss items during saving: ${JSON.stringify(contentLoss.losses)}` })] : [])] };
