@@ -7,7 +7,7 @@ import { HwpHandsError } from './api';
 import { ENGINE_VERSION, imageBase64ByteLength, integer } from './engine-common';
 import type { EnginePort, EngineProvider } from './engine-port';
 import { inspectIndex, makeIndex } from './markdown-index';
-import { createRecoveryV3Header, createRecoveryV3Line, encodeRecoveryV3, type RecoveryV3Header, type RecoveryV3Line } from './recovery-journal';
+import { createRecoveryV3Header, createRecoveryV3Line, encodeRecoveryV3, recoveryFingerprint, type RecoveryV3Header, type RecoveryV3Line } from './recovery-journal';
 import { AutosaveScheduler, type AutosaveCandidate, type AutosaveDocumentHandle, type AutosaveInput, type AutosaveOutcome, type AutosaveSchedulerOptions, type AutosaveStatus, type AutosaveViewHandle } from './autosave-scheduler';
 import { EditActorLedger, validateActionActor, validateEditActor, validatePersistedActors, type EditActor, type PersistedActors } from './edit-actors';
 import { PreparedSaveStore, canonicalSaveJson, type PreparedSave, type PreparedSaveArtifact, type PreparedSavePermit, type PreparedSaveReceipt, type PreparedSaveTicket } from './prepared-save';
@@ -46,6 +46,11 @@ export interface Storage {
   writeRecovery(path: string, recovery: Recovery): Promise<void>;
   appendRecovery?(path: string, line: RecoveryV3Line, maxBytes: number): Promise<void>;
   removeRecovery(path: string): Promise<void>;
+  /**
+   * Moves the active record, byte for byte, into a sibling archive folder without overwriting anything and resolves with the archive path.
+   * It must move only the record whose recoveryFingerprint is the expected one, and leave the active record untouched when it fails.
+   */
+  archiveRecovery?(path: string, expectedFingerprint: string, now?: number): Promise<string>;
   /** Every readable recovery record of at most maxBytes, for telling a person what is waiting. Unreadable or larger ones are left out. */
   recoveryRecords?(maxBytes: number): Promise<Recovery[]>;
   cleanupPlan?(now?: number): Promise<CleanupPlan>;
@@ -206,6 +211,35 @@ function decodeBase64(value: unknown, label: string): Uint8Array {
   if (bytes.toString('base64') !== value) throw new HwpHandsError('VERIFY_FAILED', LT({ ko: () => `복구 기록 ${label} 인코딩이 올바르지 않습니다.`, en: () => `Invalid recovery record ${label} encoding.` }));
   return bytes;
 }
+/** The Hangul-free parts of a recovery record's writer, for telling a person which HWP Hands wrote it. */
+const writerLabel = (value: unknown): string => typeof value === 'string' ? value.replace(/[^\x20-\x7e]/g, '').slice(0, 64) || '?' : '?';
+const oldEngineBlocked = (record: { pluginVersion?: unknown; engineVersion?: unknown }, reason: string): HwpHandsError => {
+  const plugin = writerLabel(record.pluginVersion), engine = writerLabel(record.engineVersion);
+  return new HwpHandsError('VERIFY_FAILED', LT({
+    ko: () => `이 문서는 열지 않았습니다. 이전 버전(HWP Hands ${plugin}, 엔진 ${engine})이 남긴 복구 기록에 저장하지 않은 내용이 있거나 저장이 끝났는지 확인할 수 없습니다. 복구 기록과 원본 문서는 그대로 보존했습니다. 복구하려면 그 엔진을 쓴 정확한 이전 HWP Hands 버전을 잠시 다시 설치해 이 문서를 열고 저장한 뒤 다시 업데이트하세요. 어려우면 별도 사본으로 복구하는 지원 절차를 요청하세요. 새 버전은 이 기록을 강제로 재생하거나 다시 쓰지 않습니다.`,
+    en: () => `This document was not opened. The recovery record left by an earlier version (HWP Hands ${plugin}, engine ${engine}) holds unsaved changes, or it cannot be shown to be fully saved. The recovery record and the original document were kept untouched. To recover, temporarily reinstall that exact HWP Hands version, open this document and save it, then update again. If that is not possible, ask for the support procedure that recovers into a separate copy. This version never replays or rewrites such a record.`,
+  }), { kind: 'old-engine-recovery-blocked', pluginVersion: plugin, engineVersion: engine, reason });
+};
+/** A record that names another engine than this build's. Version 1 records name none and keep their normal path. */
+export function isOldEngineRecovery(record: unknown): record is RecoveryV2 | RecoveryV3 {
+  const item = record as { version?: unknown; engineVersion?: unknown } | null | undefined;
+  return !!item && typeof item === 'object' && (item.version === 2 || item.version === 3) && typeof item.engineVersion === 'string' && item.engineVersion !== ENGINE_VERSION;
+}
+/** Edits that no person made and no explicit save approved. `undefined`: the record does not say who made an edit, so nothing can be claimed. */
+function pendingNonHumanEdits(actors: PersistedActors | undefined, actions: unknown[]): number | undefined {
+  const approved = new Set(actors?.approved ?? []);
+  let pending = (actors?.seed ?? []).filter(entry => !approved.has(entry.id)).length;
+  for (const action of actions) {
+    if (!action || typeof action !== 'object' || Array.isArray(action)) return undefined;
+    const item = action as { history?: unknown; commands?: unknown; actor?: { kind?: unknown } | null; editId?: unknown };
+    if (item.history === 'undo' || item.history === 'redo') continue;
+    if (!Array.isArray(item.commands) || !item.actor || typeof item.actor !== 'object' || typeof item.editId !== 'string') return undefined;
+    if (item.actor.kind === 'human') continue;
+    if (item.actor.kind !== 'ai' && item.actor.kind !== 'unknown') return undefined;
+    if (!approved.has(item.editId)) pending++;
+  }
+  return pending;
+}
 export function documentPath(input: string): string {
   if (typeof input !== 'string') throw new HwpHandsError('INVALID_PATH', L({ ko: '볼트 상대 경로를 사용하세요.', en: "Use a Vault-relative path." }));
   const path = input.replaceAll('\\', '/');
@@ -235,7 +269,7 @@ export function unapprovedAiEdits(record: Recovery): number {
 }
 /** One applied (not dry-run) transaction, as the manager recorded it. */
 export interface AppliedEdit { path: string; sessionId: string; revisionBefore: number; revisionAfter: number; commands: Command[]; actor: EditActor['kind'] }
-interface Session { path: string; sessionId: string; engine: EnginePort; followingSignature?: { revision: number; page: number; value: string }; pageCount: number; revision: number; references: number; legacyReferences: number; idleTimer?: ReturnType<typeof setTimeout>; dirty: boolean; conflict: boolean; baseHash: string; sourceGuard: HwpSourceGuard; sectionTails: SectionTailsInspection; undo: number[]; redo: number[]; origins: Map<number, number>; actorLedger: EditActorLedger; seed: Uint8Array; actions: RecoveryAction[]; actionBytes: number; commandCount: number; checkpointAttempt?: { seed: Uint8Array; actionCount: number; actionBytes: number; result: 'success' | 'validation-failed' }; historyLimit: number; journalSequence?: number; journalTailHash?: string; journalActionCount: number; journalNeedsRewrite?: boolean; journalIntendedSaveHash?: string; activeGroup?: { id: string; snapshot: number; lastAt: number; lastCommand: Command; actor: EditActor }; /** Since the working copy last matched the file: undefined = no edit, an id = only this AI actor's own edits, null = anything else. */ soleAiActor?: string | null; /** Its unsaved changes were replayed from an earlier run's recovery record and nobody was asked yet. */ recoveredUnasked?: boolean; capabilityCache?: DocumentCapabilities; writePreflight?: SaveFormatCapability; queryCache: Map<string, { value: unknown; bytes: number }>; queryCacheBytes: number; typingCarry: Map<string, { value: unknown; bytes: number }> }
+interface Session { path: string; sessionId: string; engine: EnginePort; followingSignature?: { revision: number; page: number; value: string }; pageCount: number; revision: number; references: number; legacyReferences: number; idleTimer?: ReturnType<typeof setTimeout>; dirty: boolean; conflict: boolean; baseHash: string; sourceGuard: HwpSourceGuard; sectionTails: SectionTailsInspection; undo: number[]; redo: number[]; origins: Map<number, number>; actorLedger: EditActorLedger; seed: Uint8Array; actions: RecoveryAction[]; actionBytes: number; commandCount: number; checkpointAttempt?: { seed: Uint8Array; actionCount: number; actionBytes: number; result: 'success' | 'validation-failed' }; historyLimit: number; journalSequence?: number; journalTailHash?: string; journalActionCount: number; journalNeedsRewrite?: boolean; journalIntendedSaveHash?: string; activeGroup?: { id: string; snapshot: number; lastAt: number; lastCommand: Command; actor: EditActor }; /** Since the working copy last matched the file: undefined = no edit, an id = only this AI actor's own edits, null = anything else. */ soleAiActor?: string | null; /** Its unsaved changes were replayed from an earlier run's recovery record and nobody was asked yet. */ recoveredUnasked?: boolean; /** An earlier version's record, proven saved, was archived while this session opened and nobody was told yet. */ archivedRecovery?: { pluginVersion: string; engineVersion: string; archive: string }; capabilityCache?: DocumentCapabilities; writePreflight?: SaveFormatCapability; queryCache: Map<string, { value: unknown; bytes: number }>; queryCacheBytes: number; typingCarry: Map<string, { value: unknown; bytes: number }> }
 interface PathTransition { prefixes: string[]; promise: Promise<void>; release: () => void }
 type VerificationDetails = Omit<VerificationReport, keyof State>;
 interface PreservationBuckets { buckets: Record<string, unknown>; coverageWarnings: string[] }
@@ -660,11 +694,85 @@ export class DocumentManager {
     if (seed.byteLength !== record.seedBytes || hash(seed) !== record.seedHash || actions.length !== record.actionCount || commandCount !== record.commandCount) throw new HwpHandsError('VERIFY_FAILED', L({ ko: '복구 기록 seed 또는 명령 지문이 일치하지 않습니다.', en: "Recovery seed or command fingerprint does not match." }));
     return { path, baseHash: record.baseHash, seed, actions, actors: content.actors === undefined ? undefined : validatePersistedActors(content.actors), historyLimit: record.historyLimit, intendedSaveHash: record.intendedSaveHash, migrated: record.pluginVersion !== this.pluginVersion || !!this.storage.appendRecovery };
   }
+  /**
+   * Reads what an earlier engine's record proves about the document on disk, without replaying or relabelling anything.
+   * Only the format's own integrity is checked (hashes, chain, sizes); command names, plugin and schema versions are replay concerns.
+   * Returns when the record is proven fully saved; every other outcome throws and the record stays where it is.
+   */
+  private inspectOldEngineRecovery(record: RecoveryV2 | RecoveryV3, path: string, diskHash: string): void {
+    const damaged = (): never => { throw new HwpHandsError('VERIFY_FAILED', L({ ko: '복구 기록 무결성 검사에 실패했습니다. 기존 기록을 보존했습니다.', en: "Recovery record integrity check failed. Existing records were preserved." })); };
+    const maxBytes = this.maxRecoveryBytes();
+    if (record.path !== path || typeof record.baseHash !== 'string' || !HASH_PATTERN.test(record.baseHash) || typeof record.seedHash !== 'string' || !HASH_PATTERN.test(record.seedHash)
+      || typeof record.recordHash !== 'string' || !HASH_PATTERN.test(record.recordHash) || (record.intendedSaveHash !== undefined && (typeof record.intendedSaveHash !== 'string' || !HASH_PATTERN.test(record.intendedSaveHash)))
+      || !Number.isInteger(record.seedBytes) || record.seedBytes < 1) return damaged();
+    let seedText: unknown, actions: unknown, actors: PersistedActors | undefined, truncatedTail = false;
+    if (record.version === 3) {
+      if (typeof record.tailHash !== 'string' || !HASH_PATTERN.test(record.tailHash) || typeof record.truncatedTail !== 'boolean' || !Array.isArray(record.actions)
+        || !Number.isSafeInteger(record.sequence) || record.sequence !== record.actions.length) return damaged();
+      const { actions: _actions, sequence: _sequence, tailHash: _tailHash, truncatedTail: _truncatedTail, recordHash: _recordHash, ...headerFields } = record;
+      const header = createRecoveryV3Header(headerFields);
+      if (record.recordHash !== header.recordHash) return damaged();
+      let tail = header.recordHash;
+      for (let index = 0; index < record.actions.length; index++) tail = createRecoveryV3Line(index + 1, tail, record.actions[index]).hash;
+      if (record.tailHash !== tail) return damaged();
+      seedText = record.seed; actions = record.actions; truncatedTail = record.truncatedTail;
+      actors = record.actors === undefined ? undefined : validatePersistedActors(record.actors);
+    } else {
+      if (typeof record.payloadHash !== 'string' || !HASH_PATTERN.test(record.payloadHash) || typeof record.payload !== 'string' || !Number.isInteger(record.payloadBytes) || record.payloadBytes < 1
+        || !Number.isInteger(record.expandedBytes) || record.expandedBytes < 1 || record.expandedBytes > maxBytes || !Number.isInteger(record.actionCount) || record.actionCount < 0
+        || record.payload.length > Math.ceil(maxBytes * 4 / 3) + 4) return damaged();
+      const compressed = decodeBase64(record.payload, 'payload');
+      if (compressed.byteLength !== record.payloadBytes || hash(compressed) !== record.payloadHash) return damaged();
+      const { recordHash: _recordHash, ...body } = record;
+      if (recoveryRecordHash(body) !== record.recordHash) return damaged();
+      let payload: unknown;
+      try {
+        const expanded = inflateSync(compressed, { maxOutputLength: maxBytes });
+        if (expanded.byteLength !== record.expandedBytes) return damaged();
+        payload = JSON.parse(Buffer.from(expanded).toString('utf8'));
+      } catch (error) { if (error instanceof HwpHandsError) throw error; return damaged(); }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !('seed' in payload) || !('actions' in payload)) return damaged();
+      const content = payload as { seed: unknown; actions: unknown; actors?: unknown };
+      if (!Array.isArray(content.actions) || content.actions.length !== record.actionCount) return damaged();
+      seedText = content.seed; actions = content.actions;
+      actors = content.actors === undefined ? undefined : validatePersistedActors(content.actors);
+    }
+    const seed = decodeBase64(seedText, 'seed');
+    if (seed.byteLength !== record.seedBytes || hash(seed) !== record.seedHash) return damaged();
+    const list = actions as unknown[], pending = pendingNonHumanEdits(actors, list);
+    // The disk must be what this record says was saved: the intended save, or a checkpoint that has no work left and already is the file.
+    const savedToDisk = (record.intendedSaveHash !== undefined && record.intendedSaveHash === diskHash) || (list.length === 0 && record.seedHash === diskHash);
+    if (truncatedTail) throw oldEngineBlocked(record, 'truncated-tail');
+    if (!savedToDisk) throw oldEngineBlocked(record, 'not-proven-saved');
+    if (pending === undefined) throw oldEngineBlocked(record, 'edit-author-unknown');
+    if (pending > 0) throw oldEngineBlocked(record, 'pending-approval');
+  }
+  /** Moves a record that inspectOldEngineRecovery proved saved out of the active folder. Any failure leaves it active and opening blocked. */
+  private async archiveOldEngineRecovery(record: RecoveryV2 | RecoveryV3, path: string, diskHash: string): Promise<{ pluginVersion: string; engineVersion: string; archive: string }> {
+    const failed = (cause: unknown): HwpHandsError => {
+      if (cause instanceof HwpHandsError && cause.code === 'FILE_CONFLICT') return cause;
+      return new HwpHandsError('VERIFY_FAILED', LT({
+        ko: () => `이전 버전이 남긴 복구 기록은 저장이 끝난 것으로 확인했지만 보관 폴더로 옮기지 못해 문서를 열지 않았습니다. 복구 기록과 원본 문서는 그대로입니다. 문제를 해결한 뒤 다시 열면 보관을 다시 시도합니다. (${String(cause)})`,
+        en: () => `The recovery record left by an earlier version was confirmed as fully saved, but it could not be moved to the archive folder, so the document was not opened. The recovery record and the original document are unchanged. Opening it again retries the archiving once the problem is fixed. (${String(cause)})`,
+      }), { kind: 'old-engine-recovery-archive-failed', cause: String(cause) });
+    };
+    if (!this.storage.archiveRecovery) throw failed(new Error('This storage cannot archive recovery records.'));
+    try {
+      // The document and the record may have changed since they were read; the move is only for exactly what was inspected.
+      if (hash(await this.storage.read(path)) !== diskHash) throw new HwpHandsError('FILE_CONFLICT', L({ ko: '문서가 복구 기록을 확인한 뒤 바뀌어 기록을 보관하지 않았습니다.', en: "The document changed after its recovery record was inspected, so the record was not archived." }));
+      const archive = await this.storage.archiveRecovery(path, recoveryFingerprint(record));
+      return { pluginVersion: writerLabel(record.pluginVersion), engineVersion: writerLabel(record.engineVersion), archive };
+    } catch (error) { throw failed(error); }
+  }
   private async session(path: string): Promise<Session> {
     const existing = this.sessions.get(path); if (existing) return existing;
     await this.engineProvider.initialize(); const bytes = await this.storage.read(path);
     if (bytes.byteLength > this.options.maxFileBytes) throw new HwpHandsError('INVALID_ARGUMENT', L({ ko: '문서가 설정된 최대 크기를 초과합니다.', en: "Document exceeds the configured maximum size." }));
-    const diskHash = hash(bytes), recoveryRecord = await this.storage.readRecovery(path, this.maxRecoveryBytes()), recovery = recoveryRecord ? this.decodeRecovery(recoveryRecord, path) : undefined;
+    const diskHash = hash(bytes), recoveryRecord = await this.storage.readRecovery(path, this.maxRecoveryBytes());
+    // An earlier engine's record is never replayed or rewritten: it is either proven saved (archived below) or it blocks opening.
+    const oldEngineRecord = isOldEngineRecovery(recoveryRecord) ? recoveryRecord : undefined;
+    if (oldEngineRecord) this.inspectOldEngineRecovery(oldEngineRecord, path, diskHash);
+    const recovery = recoveryRecord && !oldEngineRecord ? this.decodeRecovery(recoveryRecord, path) : undefined;
     const replayRecovery = !!recovery?.actions.length && recovery.intendedSaveHash !== diskHash;
     const seed = replayRecovery ? recovery.seed : bytes;
     const sourceGuard = hwpSourceGuard(path, bytes, replayRecovery ? seed : undefined);
@@ -728,7 +836,8 @@ export class DocumentManager {
         s.actions = recovery.actions; s.actionBytes = actionsSize(s.actions); s.commandCount = s.actions.reduce((count, action) => count + ('commands' in action ? action.commands.length : 0), 0); s.dirty = true; s.soleAiActor = null; s.conflict = diskHash !== s.baseHash;
         s.recoveredUnasked = true;
         if (recovery.migrated) { try { await this.persistRecovery(s); } catch (error) { console.error('HWP Hands recovery migration:', error); } }
-      } else if (recoveryRecord) { await this.storage.removeRecovery(path); }
+      } else if (oldEngineRecord) { s.archivedRecovery = await this.archiveOldEngineRecovery(oldEngineRecord, path, diskHash); }
+      else if (recoveryRecord) { await this.storage.removeRecovery(path); }
     } catch (error) { await this.release(s); throw error; }
     this.sessions.set(path, s); this.emit('opened', s); return s;
   }
@@ -1844,6 +1953,13 @@ export class DocumentManager {
     if (!s?.recoveredUnasked) return false;
     s.recoveredUnasked = false;
     return s.dirty;
+  }
+  /** Internal, once per session: an earlier version's recovery record was proven saved and archived while the document opened. */
+  takeArchivedRecovery(sessionId: string): { pluginVersion: string; engineVersion: string; archive: string } | undefined {
+    const s = [...this.sessions.values()].find(item => item.sessionId === sessionId);
+    const archived = s?.archivedRecovery;
+    if (s) s.archivedRecovery = undefined;
+    return archived;
   }
   /** Internal, for the close prompt: an unsaved working copy that no view or API consumer holds any more. */
   unheldUnsaved(path: string): State | undefined {

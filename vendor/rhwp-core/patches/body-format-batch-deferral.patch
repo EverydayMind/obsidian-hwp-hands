@@ -1,16 +1,16 @@
 diff --git a/src/document_core/commands/document.rs b/src/document_core/commands/document.rs
-index 30208a0a4f9f3117b38e30da5db4c57e9b94c936..3893bbdbf2ba2174c4496032c23c3dc1db578ebf 100644
+index 14cc94579..364a51fac 100644
 --- a/src/document_core/commands/document.rs
 +++ b/src/document_core/commands/document.rs
-@@ -469,6 +469,7 @@ impl DocumentCore {
-             bin_data_epoch: 0,
+@@ -507,6 +507,7 @@ impl DocumentCore {
+             loaded_unreferenced_bin_data: Default::default(),
              batch_mode: false,
              pending_cell_format_vpos: false,
 +            batch_recompose_sections: Vec::new(),
              event_log: Vec::new(),
              overflow_links_cache: RefCell::new(HashMap::new()),
              snapshot_store: Vec::new(),
-@@ -2556,6 +2557,7 @@ impl DocumentCore {
+@@ -2865,6 +2866,7 @@ impl DocumentCore {
  
          self.document = document;
          self.pending_cell_format_vpos = false;
@@ -18,7 +18,7 @@ index 30208a0a4f9f3117b38e30da5db4c57e9b94c936..3893bbdbf2ba2174c4496032c23c3dc1
          self.canvas_metrics = None;
          self.render_normalization.text_reflowed_tables.clear();
          self.bump_bin_data_epoch();
-@@ -3742,6 +3744,16 @@ impl DocumentCore {
+@@ -4321,6 +4323,16 @@ impl DocumentCore {
      /// 종료 시 paginate()를 1회 실행하여 모든 dirty 구역을 처리한다.
      pub fn end_batch_native(&mut self) -> Result<String, HwpError> {
          self.batch_mode = false;
@@ -36,10 +36,10 @@ index 30208a0a4f9f3117b38e30da5db4c57e9b94c936..3893bbdbf2ba2174c4496032c23c3dc1
          self.paginate();
          let result = self.serialize_event_log();
 diff --git a/src/document_core/commands/formatting.rs b/src/document_core/commands/formatting.rs
-index bdd480935fe2ac96d0ec3746514065622d31ded8..6276b5901f2297212c5c21343c1da32d369f7dee 100644
+index ecb89a778..8c5630e7e 100644
 --- a/src/document_core/commands/formatting.rs
 +++ b/src/document_core/commands/formatting.rs
-@@ -1222,7 +1222,7 @@ impl DocumentCore {
+@@ -1306,7 +1306,7 @@ impl DocumentCore {
          }
  
          self.document.sections[sec_idx].raw_stream = None;
@@ -48,7 +48,7 @@ index bdd480935fe2ac96d0ec3746514065622d31ded8..6276b5901f2297212c5c21343c1da32d
          self.event_log.push(DocumentEvent::CharFormatChanged {
              section: sec_idx,
              para: para_idx,
-@@ -1347,6 +1347,20 @@ impl DocumentCore {
+@@ -1431,6 +1431,20 @@ impl DocumentCore {
          }
      }
  
@@ -69,7 +69,7 @@ index bdd480935fe2ac96d0ec3746514065622d31ded8..6276b5901f2297212c5c21343c1da32d
      /// 글자 서식 적용 (네이티브) — 셀 내 문단
      pub fn apply_char_format_in_cell_native(
          &mut self,
-@@ -1781,7 +1795,7 @@ impl DocumentCore {
+@@ -1886,7 +1900,7 @@ impl DocumentCore {
          }
  
          self.document.sections[sec_idx].raw_stream = None;
@@ -78,7 +78,7 @@ index bdd480935fe2ac96d0ec3746514065622d31ded8..6276b5901f2297212c5c21343c1da32d
          self.event_log.push(DocumentEvent::ParaFormatChanged {
              section: sec_idx,
              para: para_idx,
-@@ -2583,7 +2597,7 @@ impl DocumentCore {
+@@ -2698,7 +2712,7 @@ impl DocumentCore {
  
              self.reflow_body_paragraph(sec_idx, para_idx);
              self.document.sections[sec_idx].raw_stream = None;
@@ -87,7 +87,7 @@ index bdd480935fe2ac96d0ec3746514065622d31ded8..6276b5901f2297212c5c21343c1da32d
              self.event_log.push(DocumentEvent::CharFormatChanged {
                  section: sec_idx,
                  para: para_idx,
-@@ -2633,7 +2647,7 @@ impl DocumentCore {
+@@ -2748,7 +2762,7 @@ impl DocumentCore {
  
          self.reflow_body_paragraph(sec_idx, para_idx);
          self.document.sections[sec_idx].raw_stream = None;
@@ -97,10 +97,10 @@ index bdd480935fe2ac96d0ec3746514065622d31ded8..6276b5901f2297212c5c21343c1da32d
              section: sec_idx,
              para: para_idx,
 diff --git a/src/document_core/mod.rs b/src/document_core/mod.rs
-index 47fccb2e1811416f867fe140a11b015ebc2c8b48..6893cebfcad9a9124df47281f5a14408eeed3445 100644
+index 41ed858aa..bba49e37e 100644
 --- a/src/document_core/mod.rs
 +++ b/src/document_core/mod.rs
-@@ -304,6 +304,8 @@ pub struct DocumentCore {
+@@ -351,6 +351,8 @@ pub struct DocumentCore {
      pub(crate) batch_mode: bool,
      /// 셀 문단 서식으로 무효화된 vpos. RowBreak 조각별 첫 변경부터 한 번만 갱신한다.
      pub(crate) pending_cell_format_vpos: bool,
@@ -109,8 +109,8 @@ index 47fccb2e1811416f867fe140a11b015ebc2c8b48..6893cebfcad9a9124df47281f5a14408
      /// 이벤트 로그 (Command 실행 시 누적)
      pub(crate) event_log: Vec<DocumentEvent>,
      /// 글상자 오버플로우 연결 캐시 (섹션별, 지연 계산)
-@@ -624,6 +626,7 @@ impl DocumentCore {
-             bin_data_epoch: 0,
+@@ -715,6 +717,7 @@ impl DocumentCore {
+             loaded_unreferenced_bin_data: Default::default(),
              batch_mode: false,
              pending_cell_format_vpos: false,
 +            batch_recompose_sections: Vec::new(),
@@ -118,22 +118,22 @@ index 47fccb2e1811416f867fe140a11b015ebc2c8b48..6893cebfcad9a9124df47281f5a14408
              overflow_links_cache: RefCell::new(HashMap::new()),
              snapshot_store: Vec::new(),
 diff --git a/src/document_core/queries/rendering.rs b/src/document_core/queries/rendering.rs
-index 75fcef0969a03682fd5f742e4caa32711b679c65..2c81be7a46b13cc6903e4f67cd026fcf638b1c00 100644
+index 3dc9f2a33..82e74b61e 100644
 --- a/src/document_core/queries/rendering.rs
 +++ b/src/document_core/queries/rendering.rs
-@@ -5039,6 +5039,7 @@ impl DocumentCore {
+@@ -5195,6 +5195,7 @@ impl DocumentCore {
      /// 만들면 같은 패스 안에서 옛 값이 섞인다.
      pub(crate) fn rebuild_derived_state(&mut self) {
          self.pending_cell_format_vpos = false;
 +        self.batch_recompose_sections.clear();
+         crate::renderer::equation::document_alignment::prepare(&mut self.document);
          self.rebuild_resolved_styles();
          self.rebuild_embedded_exact_font_sources();
-         self.recompose_all_with_horizontal_shaping();
 diff --git a/src/wasm_api/tests.rs b/src/wasm_api/tests.rs
-index fcb8ee5b57ce8c0d02678a9b9eb7599c9fe70d10..4c9c3289212a896d32440349bb34f91df12f5133 100644
+index 1a10de348..42f4f33b0 100644
 --- a/src/wasm_api/tests.rs
 +++ b/src/wasm_api/tests.rs
-@@ -21485,6 +21485,57 @@ fn test_batch_multiple_edit_types() {
+@@ -21489,6 +21489,57 @@ fn test_batch_multiple_edit_types() {
      assert!(doc.page_count() >= 1);
  }
  

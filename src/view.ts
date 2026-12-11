@@ -530,6 +530,11 @@ export class HwpView extends FileView {
       await this.refresh();
       await this.restorePendingViewState();
       if (generation === this.generation && this.plugin.manager.takeRecoveredUnasked(lease.state.sessionId)) this.askToKeepRecovered(file.path, generation);
+      const archived = generation === this.generation ? this.plugin.manager.takeArchivedRecovery(lease.state.sessionId) : undefined;
+      if (archived) new Notice(LT({
+        ko: () => `이전 버전(HWP Hands ${archived.pluginVersion})이 남긴 복구 기록은 저장이 끝난 것으로 확인되어 보관 폴더(recovery-archive)로 옮겼습니다. 문서는 저장된 내용 그대로 열렸고, 이전 세션의 실행 취소 기록만 없어졌습니다.`,
+        en: () => `The recovery record left by an earlier version (HWP Hands ${archived.pluginVersion}) was confirmed as fully saved and moved to the recovery-archive folder. The document opened as saved; only the previous session's undo history is gone.`,
+      }), 15000);
     }
     catch (error) { if (generation === this.generation) { this.statusTextEl.setText(LT({ ko: () => `열기 실패: ${String(error)}`, en: () => `Open failed: ${String(error)}` })); this.statusActivityEl.setText(''); this.pageEl.empty(); } this.plugin.report(error); }
   }

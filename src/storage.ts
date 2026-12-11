@@ -1,11 +1,11 @@
 import { LT, L } from './i18n/locale';
 import { FileSystemAdapter, TFile, TFolder, type Vault } from 'obsidian';
 import { createHash, randomUUID } from 'node:crypto';
-import { open, readdir, rename, stat } from 'node:fs/promises';
+import { constants, copyFile, link, open, readdir, rename, stat, unlink } from 'node:fs/promises';
 import type { CleanupCandidate, CleanupPlan, Recovery, RecoveryV3, Storage } from './manager';
 import { HwpHandsError } from './api';
 import { inspectIndex, rebaseIndex } from './markdown-index';
-import { decodeRecoveryV3, encodeRecoveryV3, type RecoveryV3Line } from './recovery-journal';
+import { decodeRecoveryV3, encodeRecoveryV3, recoveryArchiveName, recoveryFingerprint, type RecoveryV3Line } from './recovery-journal';
 
 export const arrayBuffer = (bytes: Uint8Array): ArrayBuffer => Uint8Array.from(bytes).buffer;
 const sameBytes = (left: Uint8Array, right: Uint8Array): boolean => left.byteLength === right.byteLength && left.every((byte, index) => byte === right[index]);
@@ -216,6 +216,40 @@ export class VaultStorage implements Storage {
   async removeRecovery(path: string): Promise<void> {
     const filename = this.recoveryPath(path);
     if (await this.vault.adapter.exists(filename)) await this.vault.adapter.remove(filename);
+  }
+  /**
+   * Moves the active record, byte for byte, into the sibling `recovery-archive` folder and returns its Vault path.
+   * It moves only the record whose decoded fingerprint is the expected one, never overwrites an archived file,
+   * and leaves the active record in place when anything fails.
+   */
+  async archiveRecovery(path: string, expectedFingerprint: string, now = Date.now()): Promise<string> {
+    const adapter = this.vault.adapter;
+    if (!(adapter instanceof FileSystemAdapter)) throw new HwpHandsError('INVALID_ARGUMENT', L({ ko: '복구 기록 보관은 데스크톱 파일 시스템을 필요로 합니다.', en: "Archiving a recovery record requires the desktop file system." }));
+    const filename = this.recoveryPath(path), current = await this.readRecovery(path);
+    if (!current || recoveryFingerprint(current) !== expectedFingerprint) throw new HwpHandsError('FILE_CONFLICT', L({ ko: '복구 기록이 확인한 뒤 바뀌어 보관하지 않았습니다.', en: "The recovery record changed after it was inspected, so it was not archived." }));
+    const folder = `${this.pluginDirectory}/recovery-archive`, recordName = filename.slice(filename.lastIndexOf('/') + 1).replace(/\.json$/, '');
+    if (!await adapter.exists(folder)) await adapter.mkdir(folder);
+    const source = adapter.getFullPath(filename);
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const relative = `${folder}/${recoveryArchiveName(recordName, now, attempt)}`, target = adapter.getFullPath(relative);
+      if (await adapter.exists(relative)) continue;
+      // A hard link fails when the name is taken, so an archived file is never replaced; the original goes only after the link exists.
+      try { await link(source, target); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
+        // A file system without hard links: an exclusive copy also refuses a taken name (rename would replace it on Windows).
+        try { await copyFile(source, target, constants.COPYFILE_EXCL); }
+        catch (copyError) {
+          if ((copyError as NodeJS.ErrnoException).code === 'EEXIST') continue;
+          try { await unlink(target); } catch { /* The copy may not have created anything. */ }
+          throw copyError;
+        }
+      }
+      try { await unlink(source); }
+      catch (error) { try { await unlink(target); } catch { /* The link is only a copy of the still-active record. */ } throw error; }
+      return relative;
+    }
+    throw new HwpHandsError('FILE_CONFLICT', L({ ko: '복구 기록 보관 파일 이름을 정하지 못했습니다.', en: "Could not choose a free name for the archived recovery record." }));
   }
 
   private async managedEntries(folder: string): Promise<ManagedEntry[]> {

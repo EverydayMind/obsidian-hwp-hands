@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 349a7f70cde6316f25cc46599f9ee3c364e9c67e..334bb5a879107c7ae1f2798159441c3696712009 100644
+index a622dbc2b..4e6795977 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1220,6 +1220,7 @@ dependencies = [
+@@ -1198,6 +1198,7 @@ dependencies = [
   "byteorder-lite",
   "color_quant",
   "gif 0.14.2",
@@ -11,10 +11,10 @@ index 349a7f70cde6316f25cc46599f9ee3c364e9c67e..334bb5a879107c7ae1f2798159441c36
   "num-traits",
   "png 0.18.1",
 diff --git a/Cargo.toml b/Cargo.toml
-index decf1b4d333f67acb4d10bbdfd96953412050d2b..6116a71eb843b1b555b3ae467bf513b89789b172 100644
+index 82e01aac5..8b6ada31a 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -339,7 +339,7 @@ unicode-bidi = "0.3.18"
+@@ -344,7 +344,7 @@ unicode-bidi = "0.3.18"
  unicode-bidi-mirroring = "0.4.0"
  unicode-properties = { version = "0.1.4", default-features = false, features = ["general-category"] }
  unicode-width = "0.2.2"
@@ -23,20 +23,20 @@ index decf1b4d333f67acb4d10bbdfd96953412050d2b..6116a71eb843b1b555b3ae467bf513b8
  zune-print = { package = "rhwp-zune-jpeg", path = "vendor/rhwp-zune-jpeg", version = "=0.5.15-rhwp.1", default-features = false, features = ["std"] }
  jpeg-encoder = { package = "rhwp-jpeg-encoder", path = "vendor/rhwp-jpeg-encoder", version = "=0.7.1-rhwp.1" }
  tiny-skia = { version = "0.12", optional = true, default-features = false, features = ["std", "simd"] }
-@@ -406,6 +406,8 @@ windows = { version = "=0.62.2", optional = true, default-features = false, feat
- [target.'cfg(target_arch = "wasm32")'.dependencies]
+@@ -413,6 +413,8 @@ windows = { version = "=0.62.2", optional = true, default-features = false, feat
+ wasm-bindgen = "0.2"
  web-sys = { version = "0.3", features = [
      "CanvasRenderingContext2d",
 +    "OffscreenCanvas",
 +    "OffscreenCanvasRenderingContext2d",
+     "Path2d",
      "CanvasWindingRule",
      "DomMatrix",
-     "CanvasGradient",
 diff --git a/src/renderer/equation/mod.rs b/src/renderer/equation/mod.rs
-index e0883b382300aab61c23b8b337716bdfeaedd1f3..4fba7b8a2877fa4aca3a1b71f932189a00e05583 100644
+index 341ed7fd4..765d0b9fe 100644
 --- a/src/renderer/equation/mod.rs
 +++ b/src/renderer/equation/mod.rs
-@@ -557,3 +557,6 @@ pub(crate) fn positioned_cjk_text(text: &str, font_size: f64, width: f64) -> Vec
+@@ -570,3 +570,6 @@ pub(crate) fn positioned_cjk_text(text: &str, font_size: f64, width: f64) -> Vec
          })
          .collect()
  }
@@ -44,10 +44,10 @@ index e0883b382300aab61c23b8b337716bdfeaedd1f3..4fba7b8a2877fa4aca3a1b71f932189a
 +#[cfg(target_arch = "wasm32")]
 +pub mod offscreen_render;
 diff --git a/src/renderer/mod.rs b/src/renderer/mod.rs
-index 488a276e623d4ff0e0f6ce1782504e7e451be830..ca2ae2c6c4fcbe560c49ee5356192fae1b27b7b8 100644
+index b250c0f38..e020f3959 100644
 --- a/src/renderer/mod.rs
 +++ b/src/renderer/mod.rs
-@@ -5320,3 +5320,6 @@ mod tests {
+@@ -5832,3 +5832,6 @@ mod tests {
  
  crate::storage::clone_fields!(PatternFillInfo, {pattern_type, tile_size, pattern_color, background_color});
  crate::storage::clone_fields!(GradientFillInfo, {gradient_type, angle, center_x, center_y, colors, positions});
@@ -55,10 +55,10 @@ index 488a276e623d4ff0e0f6ce1782504e7e451be830..ca2ae2c6c4fcbe560c49ee5356192fae
 +#[cfg(target_arch = "wasm32")]
 +pub mod offscreen_canvas;
 diff --git a/src/wasm_api.rs b/src/wasm_api.rs
-index 6436d2ee22bc9cc335a3d8271a013a7e7305f43b..af2eb2e49a8e36532a226b2ddef7a50d5ff6b62a 100644
+index 7174e928d..1e6c51191 100644
 --- a/src/wasm_api.rs
 +++ b/src/wasm_api.rs
-@@ -1191,6 +1191,49 @@ impl HwpDocument {
+@@ -1441,6 +1441,49 @@ impl HwpDocument {
      ///
      /// WASM 환경에서만 사용 가능하다. Canvas 크기는 페이지 크기 × scale로 설정된다.
      /// scale이 0 이하이면 1.0으로 처리한다 (하위호환).
@@ -90,7 +90,7 @@ index 6436d2ee22bc9cc335a3d8271a013a7e7305f43b..af2eb2e49a8e36532a226b2ddef7a50d
 +            canvas.set_height(scaled_canvas_extent(tree.page_height, scale));
 +
 +            let mut renderer = OffscreenCanvasRenderer::new(canvas)?;
-+            renderer.set_hft_outline_fonts(&self.hft_outline_fonts);
++            renderer.set_hft_outline_fonts(&self.legacy_font_outlines);
 +            renderer.show_paragraph_marks = self.show_paragraph_marks;
 +            renderer.show_control_codes = self.show_control_codes;
 +            renderer.set_scale(scale);

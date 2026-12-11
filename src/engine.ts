@@ -954,7 +954,7 @@ export class RhwpEngine {
     const formatting = this.buildFormatting(model, []), paragraphFormatting = new Map(formatting.paragraphs.map(item => [this.addressKey(item.address), item]));
     const normalizeProperties = (value: Record<string, unknown>): Record<string, unknown> => {
       if (value.fillType === 'solid' && value.patternColor === '#999999' && value.patternType === -1) {
-        return { ...value, fillType: 'none', patternColor: '#000000', patternType: 0 };
+        return { ...value, fillType: 'none', patternColor: '#000000', patternType: -1 };
       }
       return value;
     };
@@ -2461,7 +2461,7 @@ export class RhwpEngine {
       else if (key.startsWith('spacing')) integer(item as number, key, 100_000);
       else if (key === 'fillType') { if (!['none', 'solid', 'pattern'].includes(String(item))) throw new HwpHandsError('INVALID_ARGUMENT', 'fillType must be none, solid or pattern.'); }
       else if (key === 'fillColor' || key === 'patternColor') value[key] = hexColor(item, key);
-      else if (key === 'patternType') integer(item as number, key, 64);
+      else if (key === 'patternType') { if (item !== -1) integer(item as number, key, 64); }
       else {
         const border = objectRecord(item, key);
         rejectUnknownKeys(border, ['type', 'width', 'color'], key);

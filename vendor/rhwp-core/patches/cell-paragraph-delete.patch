@@ -1,8 +1,8 @@
 diff --git a/src/document_core/commands/text_editing.rs b/src/document_core/commands/text_editing.rs
-index 38c0834943c63f51650f717fae1923c7b5b477cd..a4f348d3ccbdcf1381064ac61ec0decbde2d74ee 100644
+index 636dc79d1..6fdf01017 100644
 --- a/src/document_core/commands/text_editing.rs
 +++ b/src/document_core/commands/text_editing.rs
-@@ -6626,6 +6626,38 @@ impl DocumentCore {
+@@ -6948,6 +6948,38 @@ impl DocumentCore {
          )))
      }
  
@@ -42,10 +42,10 @@ index 38c0834943c63f51650f717fae1923c7b5b477cd..a4f348d3ccbdcf1381064ac61ec0decb
      ///
      /// `restore_meta` 는 병합 undo 전용이다 — 평면 형제와 같은 규약이다 (Task #2342).
 diff --git a/src/wasm_api.rs b/src/wasm_api.rs
-index 7858aeee62f37f83031d690424d90b82a246fec3..7793c6a1eb56f342d2233ea3d795c04a52d6eee8 100644
+index eaf4689ab..1a169d18e 100644
 --- a/src/wasm_api.rs
 +++ b/src/wasm_api.rs
-@@ -2195,6 +2195,15 @@ impl HwpDocument {
+@@ -2546,6 +2546,15 @@ impl HwpDocument {
          .map_err(|e| e.into())
      }
  

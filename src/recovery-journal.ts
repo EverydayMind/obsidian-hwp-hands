@@ -122,3 +122,12 @@ export function decodeRecoveryV3(content: string, maxBytes: number): RecoveryV3R
   }
   return { ...header, actions, sequence, tailHash: previous, truncatedTail: !terminated };
 }
+
+/** Identifies one decoded record's content, so a move can prove it is moving the record that was inspected. */
+export function recoveryFingerprint(record: unknown): string { return digest(JSON.stringify(record)); }
+
+/** `<record name>-<UTC time>[-<n>].json`: the record name keeps the document's hash, the time and the counter keep names from colliding. */
+export function recoveryArchiveName(recordName: string, at: number, attempt = 0): string {
+  const time = new Date(at).toISOString().replace(/[-:.]/g, '');
+  return `${recordName}-${time}${attempt ? `-${attempt}` : ''}.json`;
+}

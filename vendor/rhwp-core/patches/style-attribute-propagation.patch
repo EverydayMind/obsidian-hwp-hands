@@ -1,8 +1,8 @@
 diff --git a/src/document_core/commands/formatting.rs b/src/document_core/commands/formatting.rs
-index bd2b7a130db4adbcd6ce7d8fb2ca2d14e5bb1307..bdd480935fe2ac96d0ec3746514065622d31ded8 100644
+index fad14a075..ecb89a778 100644
 --- a/src/document_core/commands/formatting.rs
 +++ b/src/document_core/commands/formatting.rs
-@@ -2235,6 +2235,218 @@ impl DocumentCore {
+@@ -2350,6 +2350,218 @@ impl DocumentCore {
          base_psid
      }
  
@@ -221,7 +221,7 @@ index bd2b7a130db4adbcd6ce7d8fb2ca2d14e5bb1307..bdd480935fe2ac96d0ec374651406562
      /// 본문 문단의 LineSeg를 현재 CharShape/ParaShape 기준으로 다시 계산한다.
      pub(crate) fn reflow_body_paragraph(&mut self, sec_idx: usize, para_idx: usize) {
          let para_shape_id = match self
-@@ -2381,10 +2593,25 @@ impl DocumentCore {
+@@ -2496,10 +2708,25 @@ impl DocumentCore {
              return Ok("{\"ok\":true}".to_string());
          }
  
@@ -251,7 +251,7 @@ index bd2b7a130db4adbcd6ce7d8fb2ca2d14e5bb1307..bdd480935fe2ac96d0ec374651406562
  
          let para = self
              .document
-@@ -2397,13 +2624,11 @@ impl DocumentCore {
+@@ -2512,13 +2739,11 @@ impl DocumentCore {
  
          para.style_id = style_id as u8;
          para.para_shape_id = new_para_shape_id;
@@ -270,7 +270,7 @@ index bd2b7a130db4adbcd6ce7d8fb2ca2d14e5bb1307..bdd480935fe2ac96d0ec374651406562
          }
  
          self.reflow_body_paragraph(sec_idx, para_idx);
-@@ -2488,10 +2713,15 @@ impl DocumentCore {
+@@ -2603,10 +2828,15 @@ impl DocumentCore {
          }
  
          let new_para_shape_id = match old_style.as_ref() {
@@ -287,7 +287,7 @@ index bd2b7a130db4adbcd6ce7d8fb2ca2d14e5bb1307..bdd480935fe2ac96d0ec374651406562
          self.restamp_cell_format_origin(
              (
                  sec_idx,
-@@ -2516,13 +2746,9 @@ impl DocumentCore {
+@@ -2631,13 +2861,9 @@ impl DocumentCore {
              cell_para.para_shape_id = new_para_shape_id;
              cell_para.cell_format_vpos_dirty = true;
              restamp_indentation(&mut cell_para.line_segs, old_indent, new_indent);
@@ -305,10 +305,10 @@ index bd2b7a130db4adbcd6ce7d8fb2ca2d14e5bb1307..bdd480935fe2ac96d0ec374651406562
          }
  
 diff --git a/src/model/document.rs b/src/model/document.rs
-index 587a2337236a86299eb5190c58c5688ec4e0106e..9c2b319d9a721b866a05985aa0d0462f4988b896 100644
+index 6090d985c..67087e6db 100644
 --- a/src/model/document.rs
 +++ b/src/model/document.rs
-@@ -754,6 +754,81 @@ impl Document {
+@@ -850,6 +850,81 @@ impl Document {
          new_id
      }
  
@@ -391,10 +391,10 @@ index 587a2337236a86299eb5190c58c5688ec4e0106e..9c2b319d9a721b866a05985aa0d0462f
      pub fn find_or_create_tab_def(&mut self, new_td: super::style::TabDef) -> u16 {
          // 동일한 TabDef가 이미 있는지 검색
 diff --git a/src/model/paragraph.rs b/src/model/paragraph.rs
-index 743cfd6d6abf869df6f8c001fa42f84cc90bff16..c8444900df4b96bfbbb263c0b21e6d9ad4291680 100644
+index d12d66ac0..5f8d9c154 100644
 --- a/src/model/paragraph.rs
 +++ b/src/model/paragraph.rs
-@@ -3907,6 +3907,32 @@ impl Paragraph {
+@@ -4515,6 +4515,32 @@ impl Paragraph {
          }
      }
  
@@ -428,10 +428,10 @@ index 743cfd6d6abf869df6f8c001fa42f84cc90bff16..c8444900df4b96bfbbb263c0b21e6d9a
      pub fn apply_char_shape_to_entire_text(&mut self, char_shape_id: u32) {
          let text_len = self.text.chars().count();
 diff --git a/src/model/style.rs b/src/model/style.rs
-index ca1e5e29aa6621599e3ac50dde3bd64c7538980b..8a38108c7e86b6e98cdf43f45b947c2ca1a14f5a 100644
+index dff4405f1..9e943637f 100644
 --- a/src/model/style.rs
 +++ b/src/model/style.rs
-@@ -1224,6 +1224,130 @@ impl ParaShapeMods {
+@@ -1342,6 +1342,130 @@ impl ParaShapeMods {
      }
  }
  
@@ -562,7 +562,7 @@ index ca1e5e29aa6621599e3ac50dde3bd64c7538980b..8a38108c7e86b6e98cdf43f45b947c2c
  #[cfg(test)]
  mod tests {
      use super::*;
-@@ -1320,6 +1444,21 @@ mod tests {
+@@ -1438,6 +1562,21 @@ mod tests {
          assert_eq!(cs.text_color, 0);
      }
  
@@ -585,10 +585,10 @@ index ca1e5e29aa6621599e3ac50dde3bd64c7538980b..8a38108c7e86b6e98cdf43f45b947c2c
      fn test_alignment_variants() {
          assert_eq!(Alignment::default(), Alignment::Justify);
 diff --git a/src/wasm_api.rs b/src/wasm_api.rs
-index 7793c6a1eb56f342d2233ea3d795c04a52d6eee8..6436d2ee22bc9cc335a3d8271a013a7e7305f43b 100644
+index 1a169d18e..7174e928d 100644
 --- a/src/wasm_api.rs
 +++ b/src/wasm_api.rs
-@@ -8137,7 +8137,6 @@ impl HwpDocument {
+@@ -9303,7 +9303,6 @@ impl HwpDocument {
          };
          let old_csid = style.char_shape_id as u32;
          let old_psid = style.para_shape_id;
@@ -596,7 +596,7 @@ index 7793c6a1eb56f342d2233ea3d795c04a52d6eee8..6436d2ee22bc9cc335a3d8271a013a7e
  
          // CharShape 수정
          if !char_mods_json.is_empty() && char_mods_json != "{}" {
-@@ -8202,88 +8201,9 @@ impl HwpDocument {
+@@ -9368,88 +9367,9 @@ impl HwpDocument {
          self.core.document.doc_info.styles[style_id as usize].raw_data = None;
          self.core.document.doc_info.raw_stream_dirty = true;
  
@@ -689,10 +689,10 @@ index 7793c6a1eb56f342d2233ea3d795c04a52d6eee8..6436d2ee22bc9cc335a3d8271a013a7e
          // 스타일 캐시 무효화 + 전체 리빌드
          let num_sections = self.core.document.sections.len();
 diff --git a/src/wasm_api/tests.rs b/src/wasm_api/tests.rs
-index e9e82431b7199f98c0af101b5e63308b631425a8..2907a2d0699031553c3ecb5ba7be69b6863f764f 100644
+index 0a11db07d..9522a5deb 100644
 --- a/src/wasm_api/tests.rs
 +++ b/src/wasm_api/tests.rs
-@@ -26876,3 +26876,229 @@ fn issue_4576_rebuild_derived_state_recomputes_composition_and_pagination() {
+@@ -26958,3 +26958,229 @@ fn issue_4576_rebuild_derived_state_recomputes_composition_and_pagination() {
          "페이지 트리가 기준선과 같아야 한다 (옛 코드 잔재 없음)"
      );
  }

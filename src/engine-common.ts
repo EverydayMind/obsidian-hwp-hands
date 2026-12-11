@@ -1,7 +1,7 @@
 import { LT, L } from './i18n/locale';
 import { HwpHandsError } from './api';
 
-export const ENGINE_VERSION = '0.9.0-hwp-editor.1';
+export const ENGINE_VERSION = '0.9.2-hwp-editor.1';
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
 export function imageBase64ByteLength(value: unknown): number {

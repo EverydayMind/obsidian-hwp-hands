@@ -1,8 +1,8 @@
 diff --git a/src/document_core/commands/text_editing.rs b/src/document_core/commands/text_editing.rs
-index a4f348d3ccbdcf1381064ac61ec0decbde2d74ee..9715a016e0f343f543d0c7e1ec6316938cb57aef 100644
+index 6fdf01017..344036926 100644
 --- a/src/document_core/commands/text_editing.rs
 +++ b/src/document_core/commands/text_editing.rs
-@@ -1617,6 +1617,70 @@ impl DocumentCore {
+@@ -1702,6 +1702,72 @@ impl DocumentCore {
          Self::stamp_document_caret(document, section_idx as u32, para_idx as u32, caret_utf16);
      }
  
@@ -25,6 +25,8 @@ index a4f348d3ccbdcf1381064ac61ec0decbde2d74ee..9715a016e0f343f543d0c7e1ec631693
 +            || self.layout_engine.exact_font_source_registry_counts().0 != 0
 +            || self.styles.kerning_measurement_context.is_some()
 +            || self.styles.horizontal_shaping_context.is_some()
++            // Host canvas metrics feed line breaking; leave them to the full pass.
++            || self.styles.supplemental_metrics.is_some()
 +            || self.render_normalization.sections.get(si).is_some_and(|s| s.is_some())
 +            || !para.controls.is_empty()
 +            || !para.field_ranges.is_empty()
@@ -73,87 +75,16 @@ index a4f348d3ccbdcf1381064ac61ec0decbde2d74ee..9715a016e0f343f543d0c7e1ec631693
      pub fn insert_text_native(
          &mut self,
          section_idx: usize,
-@@ -1662,6 +1726,7 @@ impl DocumentCore {
-         let apply_insert = |para: &mut Paragraph| {
+@@ -1748,7 +1814,7 @@ impl DocumentCore {
              replace_paragraph_text(para, char_offset, 0, text, active, after_inline_control);
          };
-+        let stable_geometry = self.stable_body_geometry(section_idx, para_idx);
-         let picture_band_applied =
-             self.apply_body_edit_through_picture_band(section_idx, para_idx, &apply_insert)?;
+         let new_offset = char_offset + new_chars_count;
+-        self.apply_body_text_edit(section_idx, para_idx, new_offset, &apply_insert)?;
++        self.apply_body_text_edit(section_idx, para_idx, new_offset, &apply_insert, true)?;
  
-@@ -1685,34 +1750,7 @@ impl DocumentCore {
-                 &self.document.sections[section_idx].paragraphs[para_idx],
-             );
-             self.reflow_paragraph(section_idx, para_idx);
--            let doc_hwp3_layout = self.document.layout_profile().hwp3_layout();
--            crate::renderer::composer::recalculate_section_vpos(
--                &mut self.document.sections[section_idx].paragraphs,
--                para_idx,
--                None,
--                stored_end_for_reset,
--                &self.styles,
--                self.dpi,
--                doc_hwp3_layout,
--            );
--            self.recompose_paragraph(section_idx, para_idx);
--            self.paginate_if_needed();
--
--            for _ in 0..2 {
--                let new_col = self
--                    .para_column_map
--                    .get(section_idx)
--                    .and_then(|m| m.get(para_idx))
--                    .copied()
--                    .unwrap_or(0);
--                if new_col == old_col {
--                    break;
--                }
--                // [Task #2299] 리셋 판별용 — reflow 이전 저장 흐름 end 캡처.
--                let stored_end_for_reset = crate::renderer::composer::paragraph_flow_end(
--                    &self.document.sections[section_idx].paragraphs[para_idx],
--                );
--                self.reflow_paragraph(section_idx, para_idx);
-+            if !self.reuse_body_geometry(section_idx, para_idx, stable_geometry.as_deref()) {
-                 let doc_hwp3_layout = self.document.layout_profile().hwp3_layout();
-                 crate::renderer::composer::recalculate_section_vpos(
-                     &mut self.document.sections[section_idx].paragraphs,
-@@ -1725,6 +1763,35 @@ impl DocumentCore {
-                 );
-                 self.recompose_paragraph(section_idx, para_idx);
-                 self.paginate_if_needed();
-+
-+                for _ in 0..2 {
-+                    let new_col = self
-+                        .para_column_map
-+                        .get(section_idx)
-+                        .and_then(|m| m.get(para_idx))
-+                        .copied()
-+                        .unwrap_or(0);
-+                    if new_col == old_col {
-+                        break;
-+                    }
-+                    // [Task #2299] 리셋 판별용 — reflow 이전 저장 흐름 end 캡처.
-+                    let stored_end_for_reset = crate::renderer::composer::paragraph_flow_end(
-+                        &self.document.sections[section_idx].paragraphs[para_idx],
-+                    );
-+                    self.reflow_paragraph(section_idx, para_idx);
-+                    let doc_hwp3_layout = self.document.layout_profile().hwp3_layout();
-+                    crate::renderer::composer::recalculate_section_vpos(
-+                        &mut self.document.sections[section_idx].paragraphs,
-+                        para_idx,
-+                        None,
-+                        stored_end_for_reset,
-+                        &self.styles,
-+                        self.dpi,
-+                        doc_hwp3_layout,
-+                    );
-+                    self.recompose_paragraph(section_idx, para_idx);
-+                    self.paginate_if_needed();
-+                }
-             }
-         }
- 
-@@ -1821,7 +1888,7 @@ impl DocumentCore {
+         self.event_log.push(DocumentEvent::TextInserted {
+             section: section_idx,
+@@ -1823,7 +1889,7 @@ impl DocumentCore {
                  );
              }
          };
@@ -162,7 +93,7 @@ index a4f348d3ccbdcf1381064ac61ec0decbde2d74ee..9715a016e0f343f543d0c7e1ec631693
  
          self.event_log.push(DocumentEvent::TextDeleted {
              section: section_idx,
-@@ -1864,6 +1931,7 @@ impl DocumentCore {
+@@ -1866,6 +1932,7 @@ impl DocumentCore {
              para_idx,
              char_offset + new_chars_count,
              &apply_replace,
@@ -170,29 +101,52 @@ index a4f348d3ccbdcf1381064ac61ec0decbde2d74ee..9715a016e0f343f543d0c7e1ec631693
          )?;
  
          self.event_log.push(DocumentEvent::TextDeleted {
-@@ -1916,7 +1984,9 @@ impl DocumentCore {
+@@ -1929,10 +1996,20 @@ impl DocumentCore {
+         para_idx: usize,
+         stored_end: Option<i32>,
+         retained_origin: Option<i32>,
++    ) {
++        self.reflow_paragraph(section_idx, para_idx);
++        self.recalculate_body_edit_vpos(section_idx, para_idx, stored_end, retained_origin);
++    }
++
++    fn recalculate_body_edit_vpos(
++        &mut self,
++        section_idx: usize,
++        para_idx: usize,
++        stored_end: Option<i32>,
++        retained_origin: Option<i32>,
+     ) {
+         use crate::renderer::composer::{recalculate_section_vpos_with_start, SectionReflowStart};
+ 
+-        self.reflow_paragraph(section_idx, para_idx);
+         let doc_hwp3_layout = self.document.layout_profile().hwp3_layout();
+         recalculate_section_vpos_with_start(
+             &mut self.document.sections[section_idx].paragraphs,
+@@ -1957,8 +2034,14 @@ impl DocumentCore {
          para_idx: usize,
          caret_char_offset: usize,
          apply: &dyn Fn(&mut Paragraph),
 +        allow_geometry_reuse: bool,
      ) -> Result<(), HwpError> {
-+        let stable_geometry = allow_geometry_reuse.then(|| self.stable_body_geometry(section_idx, para_idx)).flatten();
+         let retained_origin = self.terminal_float_edit_origin(section_idx, para_idx);
++        // A paragraph that starts from a retained terminal-float origin always takes
++        // the upstream path: its first line is re-anchored by that origin.
++        let stable_geometry = (allow_geometry_reuse && retained_origin.is_none())
++            .then(|| self.stable_body_geometry(section_idx, para_idx))
++            .flatten();
          let picture_band_applied =
              self.apply_body_edit_through_picture_band(section_idx, para_idx, apply)?;
  
-@@ -1938,34 +2008,7 @@ impl DocumentCore {
+@@ -1979,38 +2062,60 @@ impl DocumentCore {
+             let stored_end_for_reset = crate::renderer::composer::paragraph_flow_end(
                  &self.document.sections[section_idx].paragraphs[para_idx],
              );
-             self.reflow_paragraph(section_idx, para_idx);
--            let doc_hwp3_layout = self.document.layout_profile().hwp3_layout();
--            crate::renderer::composer::recalculate_section_vpos(
--                &mut self.document.sections[section_idx].paragraphs,
+-            self.reflow_body_edit_vpos(
+-                section_idx,
 -                para_idx,
--                None,
 -                stored_end_for_reset,
--                &self.styles,
--                self.dpi,
--                doc_hwp3_layout,
+-                retained_origin,
 -            );
 -            self.recompose_paragraph(section_idx, para_idx);
 -            self.paginate_if_needed();
@@ -206,18 +160,38 @@ index a4f348d3ccbdcf1381064ac61ec0decbde2d74ee..9715a016e0f343f543d0c7e1ec631693
 -                    .unwrap_or(0);
 -                if new_col == old_col {
 -                    break;
--                }
++            let reused = if let Some(before) = stable_geometry.as_deref() {
++                self.reflow_paragraph(section_idx, para_idx);
++                // The fast path also needs the same (absent) terminal-float origin
++                // after the reflow; anything else goes through the vpos pass.
++                if self.terminal_float_edit_origin(section_idx, para_idx) == retained_origin
++                    && self.reuse_body_geometry(section_idx, para_idx, Some(before))
++                {
++                    true
++                } else {
++                    self.recalculate_body_edit_vpos(
++                        section_idx,
++                        para_idx,
++                        stored_end_for_reset,
++                        retained_origin,
++                    );
++                    false
+                 }
 -                // [Task #2299] 리셋 판별용 — reflow 이전 저장 흐름 end 캡처.
 -                let stored_end_for_reset = crate::renderer::composer::paragraph_flow_end(
 -                    &self.document.sections[section_idx].paragraphs[para_idx],
 -                );
--                self.reflow_paragraph(section_idx, para_idx);
-+            if !self.reuse_body_geometry(section_idx, para_idx, stable_geometry.as_deref()) {
-                 let doc_hwp3_layout = self.document.layout_profile().hwp3_layout();
-                 crate::renderer::composer::recalculate_section_vpos(
-                     &mut self.document.sections[section_idx].paragraphs,
-@@ -1978,6 +2021,35 @@ impl DocumentCore {
+-                let retained_origin = self.terminal_float_edit_origin(section_idx, para_idx);
++            } else {
+                 self.reflow_body_edit_vpos(
+                     section_idx,
+                     para_idx,
+                     stored_end_for_reset,
+                     retained_origin,
                  );
++                false
++            };
++            if !reused {
                  self.recompose_paragraph(section_idx, para_idx);
                  self.paginate_if_needed();
 +
@@ -235,16 +209,12 @@ index a4f348d3ccbdcf1381064ac61ec0decbde2d74ee..9715a016e0f343f543d0c7e1ec631693
 +                    let stored_end_for_reset = crate::renderer::composer::paragraph_flow_end(
 +                        &self.document.sections[section_idx].paragraphs[para_idx],
 +                    );
-+                    self.reflow_paragraph(section_idx, para_idx);
-+                    let doc_hwp3_layout = self.document.layout_profile().hwp3_layout();
-+                    crate::renderer::composer::recalculate_section_vpos(
-+                        &mut self.document.sections[section_idx].paragraphs,
++                    let retained_origin = self.terminal_float_edit_origin(section_idx, para_idx);
++                    self.reflow_body_edit_vpos(
++                        section_idx,
 +                        para_idx,
-+                        None,
 +                        stored_end_for_reset,
-+                        &self.styles,
-+                        self.dpi,
-+                        doc_hwp3_layout,
++                        retained_origin,
 +                    );
 +                    self.recompose_paragraph(section_idx, para_idx);
 +                    self.paginate_if_needed();
@@ -252,7 +222,7 @@ index a4f348d3ccbdcf1381064ac61ec0decbde2d74ee..9715a016e0f343f543d0c7e1ec631693
              }
          }
  
-@@ -7029,6 +7101,26 @@ mod tests {
+@@ -7375,6 +7480,69 @@ mod tests {
          }
      }
  
@@ -260,10 +230,10 @@ index a4f348d3ccbdcf1381064ac61ec0decbde2d74ee..9715a016e0f343f543d0c7e1ec631693
 +    fn geometry_reuse_rejects_unsettled_state_and_sealed_raw_stream() {
 +        let mut core = DocumentCore::new_empty();
 +        core.create_blank_document_native().unwrap();
-+        core.insert_text_native(0, 0, 0, "? ??").unwrap();
++        core.insert_text_native(0, 0, 0, "가 나다").unwrap();
 +        core.split_paragraph_native(0, 0, 4, None).unwrap();
-+        core.insert_text_native(0, 1, 0, "?? ?????").unwrap();
-+        core.insert_text_native(0, 1, 1, "?").unwrap();
++        core.insert_text_native(0, 1, 0, "가나 다라마바사").unwrap();
++        core.insert_text_native(0, 1, 1, "가").unwrap();
 +        assert!(core.stable_body_geometry(0, 1).is_some());
 +        core.mark_section_dirty(0);
 +        assert!(core.stable_body_geometry(0, 1).is_none());
@@ -276,14 +246,57 @@ index a4f348d3ccbdcf1381064ac61ec0decbde2d74ee..9715a016e0f343f543d0c7e1ec631693
 +        assert!(core.stable_body_geometry(0, 1).is_none());
 +    }
 +
++    #[test]
++    fn geometry_reuse_is_refused_after_a_terminal_float_table() {
++        // samples/issue9000/kaf_table_section.hwp: section 1 paragraph 9 follows a
++        // multi-page floating table that its last fragment closes on the same column.
++        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
++            .join("samples/issue9000/kaf_table_section.hwp");
++        let bytes = std::fs::read(path).unwrap();
++        let mut direct = DocumentCore::from_bytes(&bytes).unwrap();
++        let mut reference = DocumentCore::from_bytes(&bytes).unwrap();
++        let (si, pi) = (1, 9);
++        for (step, (offset, text)) in [(0, "가나다"), (1, "라"), (2, "마바"), (0, "사")]
++            .into_iter()
++            .enumerate()
++        {
++            assert!(
++                direct.terminal_float_edit_origin(si, pi).is_some(),
++                "step {step}: the paragraph must still follow a terminal float"
++            );
++            direct.insert_text_native(si, pi, offset, text).unwrap();
++            // Batch mode never takes the geometry-reuse path.
++            reference.begin_batch_native().unwrap();
++            reference.insert_text_native(si, pi, offset, text).unwrap();
++            reference.end_batch_native().unwrap();
++            assert!(
++                !direct.dirty_paragraphs[si].as_ref().is_some_and(|bits| bits[pi]),
++                "step {step}: the fast path must be refused"
++            );
++            assert_eq!(
++                direct.document.sections[si].paragraphs[pi].line_segs,
++                reference.document.sections[si].paragraphs[pi].line_segs,
++                "step {step}"
++            );
++            assert_eq!(direct.page_count(), reference.page_count(), "step {step}");
++            for page in 0..direct.page_count() {
++                assert_eq!(
++                    direct.render_page_svg_native(page).unwrap(),
++                    reference.render_page_svg_native(page).unwrap(),
++                    "step {step} page {page}"
++                );
++            }
++        }
++    }
++
      #[test]
      fn split_paragraph_in_caption_cell_does_not_panic() {
          let mut core = DocumentCore::new_empty();
 diff --git a/src/wasm_api/tests.rs b/src/wasm_api/tests.rs
-index 2907a2d0699031553c3ecb5ba7be69b6863f764f..fcb8ee5b57ce8c0d02678a9b9eb7599c9fe70d10 100644
+index 9522a5deb..77f6016a5 100644
 --- a/src/wasm_api/tests.rs
 +++ b/src/wasm_api/tests.rs
-@@ -21485,6 +21485,62 @@ fn test_batch_multiple_edit_types() {
+@@ -21489,6 +21489,62 @@ fn test_batch_multiple_edit_types() {
      assert!(doc.page_count() >= 1);
  }
  
@@ -292,23 +305,23 @@ index 2907a2d0699031553c3ecb5ba7be69b6863f764f..fcb8ee5b57ce8c0d02678a9b9eb7599c
 +    fn fixture() -> HwpDocument {
 +        let mut doc = create_editable_doc();
 +        doc.begin_batch_native().unwrap();
-+        doc.insert_text_native(0, 0, 0, "? ??").unwrap();
++        doc.insert_text_native(0, 0, 0, "가 나다").unwrap();
 +        for i in 1..60 {
 +            doc.split_paragraph_native(0, i - 1, if i == 1 { 4 } else { 20 }, None).unwrap();
-+            doc.insert_text_native(0, i, 0, "?? ????? ????? ?????").unwrap();
++            doc.insert_text_native(0, i, 0, "가나 다라마바사 아자차카타 파하거너더").unwrap();
 +        }
 +        doc.end_batch_native().unwrap();
 +        doc
 +    }
 +    let mut direct = fixture();
 +    let mut batched = fixture();
-+    let grow = "?? ?? ?? ??? ??? ? ?????. ".repeat(8);
-+    let steps = [(3, 2, "?", 0), (3, 3, "?", 0), (3, 4, " ", 0),
-+        (3, 2, "", 1), (30, 5, "a", 0), (30, 6, "??", 0),
-+        (30, 0, grow.as_str(), 0), (30, 1, "?", 0), (30, 0, "", 150),
-+        (30, 1, "?", 0), (58, 1, "?", 0), (58, 2, "?", 0)];
++    let grow = "가나 다라 마바 사아자 차카타 파 하거너더러. ".repeat(8);
++    let steps = [(3, 2, "가", 0), (3, 3, "나", 0), (3, 4, " ", 0),
++        (3, 2, "", 1), (30, 5, "a", 0), (30, 6, "나다", 0),
++        (30, 0, grow.as_str(), 0), (30, 1, "라", 0), (30, 0, "", 150),
++        (30, 1, "마", 0), (58, 1, "바", 0), (58, 2, "사", 0)];
 +    for (step, (para, offset, text, delete)) in steps.into_iter().enumerate() {
-+        // Populate both v0.9.0 layer tree caches before changing the text.
++        // Populate both layer tree caches before changing the text.
 +        for page in 0..direct.page_count() {
 +            direct.get_page_layer_tree_native(page).unwrap();
 +            direct.render_page_svg_native(page).unwrap();

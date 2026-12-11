@@ -220,7 +220,7 @@ export class TableCellFormatModal extends FocusReturnModal {
     const patternColorRow = cell.createEl('label'); patternColorRow.appendText(L({ ko: '무늬 색 ', en: "Pattern color " }));
     const patternColor = patternColorRow.createEl('input', { type: 'color', value: this.initial.patternColor, attr: { 'aria-label': L({ ko: '셀 무늬 색상', en: "Cell pattern color" }) } });
     const patternTypeRow = cell.createEl('label'); patternTypeRow.appendText(L({ ko: '무늬 종류 ', en: "Pattern type " }));
-    const patternType = patternTypeRow.createEl('input', { type: 'number', value: String(this.initial.patternType), attr: { min: '0', max: '64', 'aria-label': L({ ko: '셀 무늬 종류', en: "Cell pattern type" }) } });
+    const patternType = patternTypeRow.createEl('input', { type: 'number', value: String(Math.max(0, this.initial.patternType)), attr: { min: '0', max: '64', 'aria-label': L({ ko: '셀 무늬 종류', en: "Cell pattern type" }) } });
     const updateFillControls = (): void => {
       fillColor.disabled = fillMode.value !== 'solid';
       patternColor.disabled = fillMode.value !== 'pattern'; patternType.disabled = fillMode.value !== 'pattern';

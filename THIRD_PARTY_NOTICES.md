@@ -1248,11 +1248,11 @@ Trademark and copyright reports and licensing questions: pblsketch@gmail.com
 
 ## licenses/RHWP-THIRD-PARTY.md
 
-RHWP 0.9.0-hwp-editor.1 (v0.9.0 + local patches). The [complete dependency and embedded asset list](#third-party-licenses) follows. The same text is included in the published plugin?s `main.js` banner as `RHWP-THIRD-PARTY.md`.
+RHWP 0.9.2-hwp-editor.1 (v0.9.2 + local patches). The [complete dependency and embedded asset list](#third-party-licenses) follows. The same text is included in the published plugin?s `main.js` banner as `RHWP-THIRD-PARTY.md`.
 
 # Third-Party Licenses
 
-RHWP v0.9.0 + HWP Hands 로컬 패치 (`0.9.0-hwp-editor.1`)의 `Cargo.toml`과 `Cargo.lock` 기준이다. wasm32에서 `--no-default-features --features console_error_panic_hook,wasm-api`의 normal edge 의존성만 포함한다. proc-macro도 Cargo 트리에 포함하며 RHWP 자체는 제외했다. 버전별 중복을 제거했다.
+RHWP v0.9.2 + HWP Hands 로컬 패치 (`0.9.2-hwp-editor.1`)의 `Cargo.toml`과 `Cargo.lock` 기준이다. wasm32에서 `--no-default-features --features console_error_panic_hook,wasm-api`의 normal edge 의존성만 포함한다. proc-macro도 Cargo 트리에 포함하며 RHWP 자체는 제외했다. 버전별 중복을 제거했다.
 
 ## Rust 크레이트
 
@@ -1260,7 +1260,7 @@ RHWP v0.9.0 + HWP Hands 로컬 패치 (`0.9.0-hwp-editor.1`)의 `Cargo.toml`과 
 | --- | --- | --- | --- | --- |
 | adler2 | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | https://github.com/oyvindln/adler2 |  |
 | aead | 0.6.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |  |
-| aes | 0.9.3 | MIT OR Apache-2.0 | https://github.com/RustCrypto/block-ciphers |  |
+| aes | 0.9.4 | MIT OR Apache-2.0 | https://github.com/RustCrypto/block-ciphers |  |
 | argon2 | 0.6.0 | MIT OR Apache-2.0 | https://github.com/RustCrypto/password-hashes |  |
 | arrayref | 0.3.9 | BSD-2-Clause | https://github.com/droundy/arrayref |  |
 | arrayvec | 0.7.8 | MIT OR Apache-2.0 | https://github.com/bluss/arrayvec |  |
@@ -1277,7 +1277,7 @@ RHWP v0.9.0 + HWP Hands 로컬 패치 (`0.9.0-hwp-editor.1`)의 `Cargo.toml`과 
 | byteorder | 1.5.0 | Unlicense OR MIT | https://github.com/BurntSushi/byteorder | 바이너리 endian 처리 |
 | byteorder-lite | 0.1.0 | Unlicense OR MIT | https://github.com/image-rs/byteorder-lite |  |
 | cbc | 0.2.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/block-modes | HWPX 암호화 모드 |
-| cfb | 0.15.0 | MIT | https://github.com/mdsteele/rust-cfb |  |
+| cfb | 0.16.0 | MIT | https://github.com/mdsteele/rust-cfb |  |
 | cfg-if | 1.0.4 | MIT OR Apache-2.0 | https://github.com/rust-lang/cfg-if |  |
 | chacha20 | 0.10.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/stream-ciphers |  |
 | chacha20poly1305 | 0.11.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/AEADs |  |
@@ -1289,11 +1289,12 @@ RHWP v0.9.0 + HWP Hands 로컬 패치 (`0.9.0-hwp-editor.1`)의 `Cargo.toml`과 
 | console_error_panic_hook | 0.1.7 | Apache-2.0/MIT | https://github.com/rustwasm/console_error_panic_hook | WASM panic hook |
 | const-oid | 0.10.2 | Apache-2.0 OR MIT | https://github.com/RustCrypto/formats |  |
 | constant_time_eq | 0.4.2 | CC0-1.0 OR MIT-0 OR Apache-2.0 | https://github.com/cesarb/constant_time_eq |  |
+| constant_time_eq | 0.6.1 | CC0-1.0 OR MIT-0 OR Apache-2.0 | https://codeberg.org/cesarb/constant_time_eq |  |
 | core_maths | 0.1.1 | MIT | https://github.com/robertbastian/core_maths |  |
 | cpubits | 0.1.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/utils |  |
-| crc32fast | 1.5.3 | MIT OR Apache-2.0 | https://github.com/srijs/rust-crc32fast |  |
+| crc32fast | 1.5.6 | MIT OR Apache-2.0 | https://github.com/srijs/rust-crc32fast |  |
 | crypto-common | 0.2.2 | MIT OR Apache-2.0 | https://github.com/RustCrypto/traits |  |
-| ctutils | 0.4.2 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils |  |
+| ctutils | 0.4.8 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils |  |
 | curve25519-dalek | 5.0.0 | BSD-3-Clause | https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek |  |
 | data-url | 0.3.2 | MIT OR Apache-2.0 | https://github.com/servo/rust-url |  |
 | des | 0.9.0 | MIT OR Apache-2.0 | https://github.com/RustCrypto/block-ciphers | HWP3 암호화 |
@@ -1301,11 +1302,11 @@ RHWP v0.9.0 + HWP Hands 로컬 패치 (`0.9.0-hwp-editor.1`)의 `Cargo.toml`과 
 | ed25519 | 3.0.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/signatures |  |
 | ed25519-dalek | 3.0.0 | BSD-3-Clause | https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek |  |
 | embedded-io | 0.7.1 | MIT OR Apache-2.0 | https://github.com/rust-embedded/embedded-hal | IO trait |
-| encoding_rs | 0.8.42 | (Apache-2.0 OR MIT) AND BSD-3-Clause | https://github.com/hsivonen/encoding_rs |  |
+| encoding_rs | 0.8.44 | (Apache-2.0 OR MIT) AND BSD-3-Clause | https://github.com/hsivonen/encoding_rs |  |
 | equivalent | 1.0.2 | Apache-2.0 OR MIT | https://github.com/indexmap-rs/equivalent |  |
 | fax | 0.2.7 | MIT | https://github.com/pdf-rs/fax |  |
 | fdeflate | 0.3.7 | MIT OR Apache-2.0 | https://github.com/image-rs/fdeflate |  |
-| flate2 | 1.1.10 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs |  |
+| flate2 | 1.1.11 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs |  |
 | float-cmp | 0.9.0 | MIT | https://github.com/mikedilger/float-cmp |  |
 | fnv | 1.0.7 | Apache-2.0 / MIT | https://github.com/servo/rust-fnv |  |
 | fontdb | 0.23.0 | MIT | https://github.com/RazrFalcon/fontdb |  |
@@ -1330,13 +1331,13 @@ RHWP v0.9.0 + HWP Hands 로컬 패치 (`0.9.0-hwp-editor.1`)의 `Cargo.toml`과 
 | kem | 0.3.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/traits |  |
 | kurbo | 0.13.1 | Apache-2.0 OR MIT | https://github.com/linebender/kurbo |  |
 | libm | 0.2.16 | MIT | https://github.com/rust-lang/compiler-builtins |  |
-| log | 0.4.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/log |  |
+| log | 0.4.35 | MIT OR Apache-2.0 | https://github.com/rust-lang/log |  |
 | memchr | 2.8.3 | Unlicense OR MIT | https://github.com/BurntSushi/memchr |  |
 | miniz_oxide | 0.8.9 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |  |
 | miniz_oxide | 0.9.1 | MIT OR Zlib OR Apache-2.0 | https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide |  |
-| ml-dsa | 0.1.1 | Apache-2.0 OR MIT | https://github.com/RustCrypto/signatures |  |
-| ml-kem | 0.3.3 | Apache-2.0 OR MIT | https://github.com/RustCrypto/KEMs |  |
-| module-lattice | 0.2.3 | Apache-2.0 OR MIT | https://github.com/RustCrypto/KEMs |  |
+| ml-dsa | 0.1.2 | Apache-2.0 OR MIT | https://github.com/RustCrypto/signatures |  |
+| ml-kem | 0.3.4 | Apache-2.0 OR MIT | https://github.com/RustCrypto/KEMs |  |
+| module-lattice | 0.2.4 | Apache-2.0 OR MIT | https://github.com/RustCrypto/KEMs |  |
 | moxcms | 0.8.1 | BSD-3-Clause OR Apache-2.0 | https://github.com/awxkee/moxcms.git |  |
 | multiversion_no_op | 1.0.0 | Apache-2.0 OR MIT | https://github.com/hsivonen/multiversion_no_op |  |
 | num-traits | 0.2.19 | MIT OR Apache-2.0 | https://github.com/rust-num/num-traits |  |
@@ -1345,7 +1346,7 @@ RHWP v0.9.0 + HWP Hands 로컬 패치 (`0.9.0-hwp-editor.1`)의 `Cargo.toml`과 
 | pbkdf2 | 0.13.0 | MIT OR Apache-2.0 | https://github.com/RustCrypto/password-hashes | HWPX 키 파생 |
 | pcx | 0.2.5 | MIT OR Apache-2.0 OR WTFPL | https://github.com/kryptan/pcx | PCX 이미지 디코딩 |
 | pico-args | 0.5.0 | MIT | https://github.com/RazrFalcon/pico-args |  |
-| pin-project-lite | 0.2.17 | Apache-2.0 OR MIT | https://github.com/taiki-e/pin-project-lite |  |
+| pin-project-lite | 0.2.19 | Apache-2.0 OR MIT | https://github.com/taiki-e/pin-project-lite |  |
 | png | 0.18.1 | MIT OR Apache-2.0 | https://github.com/image-rs/image-png |  |
 | poly1305 | 0.9.1 | Apache-2.0 OR MIT | https://github.com/RustCrypto/universal-hashes |  |
 | polycool | 0.4.0 | MIT OR Apache-2.0 | https://github.com/linebender/kurbo |  |
@@ -1357,10 +1358,11 @@ RHWP v0.9.0 + HWP Hands 로컬 패치 (`0.9.0-hwp-editor.1`)의 `Cargo.toml`과 
 | rand_core | 0.10.1 | MIT OR Apache-2.0 | https://github.com/rust-random/rand_core |  |
 | resvg | 0.47.0 | Apache-2.0 OR MIT | https://github.com/linebender/resvg | Worker Canvas의 내장 벡터 그림 래스터화, 로컬 포크에서 WASM 사용 |
 | rgb | 0.8.53 | MIT | https://github.com/kornelski/rust-rgb |  |
+| rhwp-codec-resource | 0.1.1 | MIT | https://github.com/edwardkim/rhwp |  |
 | rhwp-contracts | 0.1.0 | MIT | https://github.com/edwardkim/rhwp |  |
 | rhwp-jpeg-encoder | 0.7.1-rhwp.1 | (MIT OR Apache-2.0) AND IJG | https://github.com/vstroebel/jpeg-encoder | 로컬 vendor; IJG 원문 아래 수록 |
-| rhwp-ooxml-chart | 0.1.0 | MIT | https://github.com/edwardkim/rhwp |  |
-| rhwp-password-crypto | 0.1.0 | MIT | https://github.com/edwardkim/rhwp |  |
+| rhwp-ooxml-chart | 0.1.2 | MIT | https://github.com/edwardkim/rhwp |  |
+| rhwp-password-crypto | 0.1.1 | MIT | https://github.com/edwardkim/rhwp |  |
 | rhwp-zune-jpeg | 0.5.15-rhwp.1 | (MIT OR Apache-2.0 OR Zlib) AND IJG | — | 로컬 vendor; IJG 원문 아래 수록 |
 | roxmltree | 0.21.2 | MIT OR Apache-2.0 | https://github.com/RazrFalcon/roxmltree |  |
 | rustybuzz | 0.20.1 | MIT | https://github.com/harfbuzz/rustybuzz |  |
@@ -1370,7 +1372,7 @@ RHWP v0.9.0 + HWP Hands 로컬 패치 (`0.9.0-hwp-editor.1`)의 `Cargo.toml`과 
 | serde_derive | 1.0.229 | MIT OR Apache-2.0 | https://github.com/serde-rs/serde |  |
 | serde_json | 1.0.154 | MIT OR Apache-2.0 | https://github.com/serde-rs/json |  |
 | sha1 | 0.11.0 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes | HWPX 암호 키 파생 |
-| sha2 | 0.11.1 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes |  |
+| sha2 | 0.11.3 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes |  |
 | sha3 | 0.12.0 | MIT OR Apache-2.0 | https://github.com/RustCrypto/hashes |  |
 | shake | 0.1.0 | MIT OR Apache-2.0 | https://github.com/RustCrypto/XOFs |  |
 | signature | 3.0.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/traits |  |
@@ -1387,9 +1389,9 @@ RHWP v0.9.0 + HWP Hands 로컬 패치 (`0.9.0-hwp-editor.1`)의 `Cargo.toml`과 
 | strum | 0.28.0 | MIT | https://github.com/Peternator7/strum | enum derive |
 | strum_macros | 0.28.0 | MIT | https://github.com/Peternator7/strum |  |
 | subtle | 2.6.1 | BSD-3-Clause | https://github.com/dalek-cryptography/subtle |  |
-| svgtypes | 0.16.1 | Apache-2.0 OR MIT | https://github.com/linebender/svgtypes | SVG 값 파싱 |
+| svgtypes | 0.16.2 | Apache-2.0 OR MIT | https://github.com/linebender/svgtypes | SVG 값 파싱 |
 | syn | 2.0.119 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn |  |
-| syn | 3.0.3 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn |  |
+| syn | 3.0.10 | MIT OR Apache-2.0 | https://github.com/dtolnay/syn |  |
 | tiff | 0.11.3 | MIT | https://github.com/image-rs/image-tiff |  |
 | tiny-skia | 0.12.0 | BSD-3-Clause | https://github.com/linebender/tiny-skia |  |
 | tiny-skia-path | 0.12.0 | BSD-3-Clause | https://github.com/linebender/tiny-skia/tree/master/path |  |
@@ -1402,7 +1404,7 @@ RHWP v0.9.0 + HWP Hands 로컬 패치 (`0.9.0-hwp-editor.1`)의 `Cargo.toml`과 
 | unicode-bidi-mirroring | 0.4.0 | MIT/Apache-2.0 | https://github.com/RazrFalcon/unicode-bidi-mirroring |  |
 | unicode-ccc | 0.4.0 | MIT/Apache-2.0 | https://github.com/RazrFalcon/unicode-ccc |  |
 | unicode-ident | 1.0.24 | (MIT OR Apache-2.0) AND Unicode-3.0 | https://github.com/dtolnay/unicode-ident |  |
-| unicode-properties | 0.1.4 | MIT/Apache-2.0 | https://github.com/unicode-rs/unicode-properties | 유니코드 문자 분류 |
+| unicode-properties | 0.1.5 | (MIT OR Apache-2.0) AND Unicode-3.0 | https://github.com/unicode-rs/unicode-properties | 유니코드 문자 분류 |
 | unicode-script | 0.5.8 | MIT OR Apache-2.0 | https://github.com/unicode-rs/unicode-script |  |
 | unicode-segmentation | 1.13.3 | MIT OR Apache-2.0 | https://github.com/unicode-rs/unicode-segmentation | grapheme/word segmentation |
 | unicode-vo | 0.1.0 | MIT/Apache-2.0 | https://github.com/RazrFalcon/unicode-vo |  |
@@ -1420,8 +1422,9 @@ RHWP v0.9.0 + HWP Hands 로컬 패치 (`0.9.0-hwp-editor.1`)의 `Cargo.toml`과 
 | xmlwriter | 0.1.0 | MIT | https://github.com/RazrFalcon/xmlwriter |  |
 | zerocopy | 0.8.56 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy |  |
 | zerocopy-derive | 0.8.56 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy |  |
-| zeroize | 1.9.1 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils |  |
-| zip | 9.1.3 | MIT | https://github.com/zip-rs/zip2 |  |
+| zeroize | 1.9.2 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils |  |
+| zeroize_derive | 1.5.0 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils |  |
+| zip | 9.8.2 | MIT | https://github.com/zip-rs/zip2 |  |
 | zlib-rs | 0.6.7 | Zlib | https://github.com/trifectatechfoundation/zlib-rs |  |
 | zmij | 1.0.23 | MIT | https://github.com/dtolnay/zmij |  |
 | zopfli | 0.8.3 | Apache-2.0 | https://github.com/zopfli-rs/zopfli |  |
@@ -1434,11 +1437,11 @@ RHWP v0.9.0 + HWP Hands 로컬 패치 (`0.9.0-hwp-editor.1`)의 `Cargo.toml`과 
 | --- | --- | --- |
 | `assets/fonts/LatinModernMath-VariableOutline-subset.otf` | GUST Font License / LPPL 1.3c 이상 | Latin Modern Math 1.959 파생본; Copyright 2012–2014 B. Jackowski, P. Strzelczyk, P. Pianowski. 글꼴 이름 변경; 원문 아래 수록 |
 
-`src`의 `include_bytes!` / `include_str!` 검색 기준 위 한 파일이다. `assets/font-rules/font_rule_registry_v2.json`은 native 전용이고 테스트 전용 파일은 제외했다. 소스에 생성된 Nimbus Roman 글꼴 계량값과 Latin Modern Math 윤곽 상수도 사용한다. Nimbus 계량값은 URW Base35 글꼴에서 추출한 데이터이며 글꼴 바이트·윤곽은 포함하지 않는다. 원본 고지는 아래와 같다. 수식 윤곽 상수는 위 Latin Modern Math와 같은 저작권·라이선스다.
+`src`의 `include_bytes!` / `include_str!` 검색 기준 글꼴 파일은 위 한 파일이다. 같은 방식으로 포함되는 `assets/fonts/enclosed-pua-metrics.json`은 RHWP 자체 소스 데이터(RHWP 라이선스)로, Haansoft Batang에서 잰 글리프 경계 수치만 담고 사유 글꼴 바이트·윤곽선은 포함하지 않는다(`src/renderer/enclosed_pua_geometry.rs:1-3`). 별도 제3자 고지는 필요 없다. `assets/font-rules/font_rule_registry_v2.json`은 native 전용이고 테스트 전용 파일은 제외했다. 소스에 생성된 Nimbus Roman 글꼴 계량값과 Latin Modern Math 윤곽 상수도 사용한다. Nimbus 계량값은 URW Base35 글꼴에서 추출한 데이터이며 글꼴 바이트·윤곽은 포함하지 않는다. 원본 고지는 아래와 같다. 수식 윤곽 상수는 위 Latin Modern Math와 같은 저작권·라이선스다.
 
 ## 동봉 고지 원문
 
-아래 원문은 이 문서 자체에 포함되어 `main.js`의 라이선스 배너에도 들어간다. 경로는 RHWP v0.9.0 소스 기준이다.
+아래 원문은 이 문서 자체에 포함되어 `main.js`의 라이선스 배너에도 들어간다. 경로는 RHWP v0.9.2 소스 기준이다.
 
 ### Latin Modern Math — GUST Font License
 
