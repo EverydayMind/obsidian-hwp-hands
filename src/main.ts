@@ -36,7 +36,7 @@ import { ViewContextService } from './ui/editor/view-context';
 import { revealOutputAnchor } from './output-anchor-reveal';
 import { OffscreenDocumentsModal } from './ui/dialogs/offscreen-documents-modal';
 import { FormatExceptionModal } from './ui/dialogs/format-exception-modal';
-import { offscreenStatusText, offscreenUnsavedDocuments, recoveredAiEditsNotice, type OffscreenDocument } from './ui/shell/offscreen-documents';
+import { normalizeAnnouncedPaths, offscreenStatusText, offscreenUnsavedDocuments, recoveredAiEditsNotice, selectRecoveryNotice, type OffscreenDocument } from './ui/shell/offscreen-documents';
 import { installPluginStyles } from './plugin-styles';
 import { DEFAULT_AGENT_TOOL_SETTINGS, setAgentEditing } from './agent/settings'; import { commandDisplayName, newDocumentPath } from './ui/human-input';
 
@@ -45,8 +45,10 @@ interface HwpHandsSettings extends ManagerOptions, InputModeSettings { autoOpenW
   agentEditTools: boolean;
   /** User opt-in for the agent save tool, used only with agentEditTools. */
   agentSaveTool: boolean;
-  agentPrivacy?: AgentPrivacyData }
-const DEFAULT_PLUGIN_SETTINGS: HwpHandsSettings = { ...DEFAULT_OPTIONS, ...DEFAULT_INPUT_MODE, ...DEFAULT_AGENT_TOOL_SETTINGS, autoOpenWithEditor: true, editorPreviewEnabled: true, editorChrome: DEFAULT_EDITOR_CHROME };
+  agentPrivacy?: AgentPrivacyData;
+  /** Paths whose recovery record was already announced at start as having no document; they are not announced again while still missing. */
+  announcedMissingRecoveries: string[] }
+const DEFAULT_PLUGIN_SETTINGS: HwpHandsSettings = { ...DEFAULT_OPTIONS, ...DEFAULT_INPUT_MODE, ...DEFAULT_AGENT_TOOL_SETTINGS, autoOpenWithEditor: true, editorPreviewEnabled: true, editorChrome: DEFAULT_EDITOR_CHROME, announcedMissingRecoveries: [] };
 function managerOptions(settings: HwpHandsSettings): ManagerOptions {
   return { backup: settings.backup, autoIndex: settings.autoIndex, historyLimit: settings.historyLimit, maxFileBytes: settings.maxFileBytes };
 }
@@ -87,6 +89,7 @@ export default class HwpHandsPlugin extends Plugin { addCommand(command: Command
     this.settings.autoOpenWithEditor = this.settings.autoOpenWithEditor !== false;
     // Keep the 0.2.x toolbar visibility switch for editorChrome migration; all documents use the page-first view.
     this.settings.editorPreviewEnabled = this.settings.editorPreviewEnabled !== false;
+    this.settings.announcedMissingRecoveries = normalizeAnnouncedPaths(saved?.announcedMissingRecoveries);
     this.settings.editorChrome = editorChromeFromSettings(saved ?? {});
     Object.assign(this.settings, normalizeInputMode(saved));
     // 0.3.0 removed the compatibility screen and the visible input box, with their settings.
@@ -148,8 +151,15 @@ export default class HwpHandsPlugin extends Plugin { addCommand(command: Command
     // After a restart the leases are gone and unsaved AI edits live only in recovery records; say so once, without opening anything.
     this.app.workspace.onLayoutReady(() => {
       const timer = window.setTimeout(() => {
-        void this.manager.recoveredAiEdits().then(records => { const text = recoveredAiEditsNotice(records); if (text) new Notice(text, 20000); })
-          .catch(error => console.error('HWP Hands recovery notice:', error));
+        void this.manager.recoveredAiEdits().then(async records => {
+          const pick = selectRecoveryNotice(records, this.settings.announcedMissingRecoveries), text = recoveredAiEditsNotice(pick.show);
+          if (text) new Notice(text, 20000);
+          if (!pick.changed) return;
+          const before = this.settings.announcedMissingRecoveries;
+          this.settings.announcedMissingRecoveries = pick.announced;
+          try { await this.saveData(this.settings); }
+          catch (error) { this.settings.announcedMissingRecoveries = before; console.error('HWP Hands recovery notice list:', error); }
+        }).catch(error => console.error('HWP Hands recovery notice:', error));
       }, 3000);
       this.register(() => window.clearTimeout(timer));
     });

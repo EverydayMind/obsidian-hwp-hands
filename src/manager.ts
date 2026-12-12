@@ -226,6 +226,10 @@ export function isOldEngineRecovery(record: unknown): record is RecoveryV2 | Rec
   const item = record as { version?: unknown; engineVersion?: unknown } | null | undefined;
   return !!item && typeof item === 'object' && (item.version === 2 || item.version === 3) && typeof item.engineVersion === 'string' && item.engineVersion !== ENGINE_VERSION;
 }
+/** The record's last save already is what the disk holds, so opening does not replay it. Opening and the start notice must agree on this. */
+export const savedAsIntended = (record: { intendedSaveHash?: unknown } | undefined, diskHash: string): boolean => typeof record?.intendedSaveHash === 'string' && record.intendedSaveHash === diskHash;
+/** What a recovery record with unsaved AI edits means for its closed document: 'replay' opening reapplies them, 'blocked' opening refuses, 'missing' no file is at the path. */
+export interface RecoveredAiEdit { path: string; aiEdits: number; state: 'replay' | 'blocked' | 'missing' }
 /** Edits that no person made and no explicit save approved. `undefined`: the record does not say who made an edit, so nothing can be claimed. */
 function pendingNonHumanEdits(actors: PersistedActors | undefined, actions: unknown[]): number | undefined {
   const approved = new Set(actors?.approved ?? []);
@@ -774,7 +778,7 @@ export class DocumentManager {
     const oldEngineRecord = isOldEngineRecovery(recoveryRecord) ? recoveryRecord : undefined;
     if (oldEngineRecord) this.inspectOldEngineRecovery(oldEngineRecord, path, diskHash);
     const recovery = recoveryRecord && !oldEngineRecord ? this.decodeRecovery(recoveryRecord, path) : undefined;
-    const replayRecovery = !!recovery?.actions.length && recovery.intendedSaveHash !== diskHash;
+    const replayRecovery = !!recovery?.actions.length && !savedAsIntended(recovery, diskHash);
     const seed = replayRecovery ? recovery.seed : bytes;
     const sourceGuard = hwpSourceGuard(path, bytes, replayRecovery ? seed : undefined);
     if (sourceGuard === 'tracked') assertHwpSourceSafe(sourceGuard);
@@ -929,14 +933,27 @@ export class DocumentManager {
   }
   /**
    * Recovery records of documents that are not open and hold AI edits no person saved. Opening such a document replays them.
-   * Reads the records only; nothing is opened, replayed or removed.
+   * Reads the records and, for same-engine records with a save marker, the document; nothing is opened, replayed, moved or removed.
+   * A record whose last save the disk already holds is left out. Any lookup or read failure counts as unknown: 'replay' (or 'blocked' for an old engine).
    */
-  async recoveredAiEdits(maxBytes = 16 * 1024 * 1024): Promise<Array<{ path: string; aiEdits: number }>> {
+  async recoveredAiEdits(maxBytes = 16 * 1024 * 1024): Promise<RecoveredAiEdit[]> {
     const records = await this.storage.recoveryRecords?.(maxBytes) ?? [];
-    return records.flatMap(record => {
-      const aiEdits = unapprovedAiEdits(record);
-      return aiEdits && typeof record.path === 'string' && !this.sessions.has(record.path) ? [{ path: record.path, aiEdits }] : [];
-    }).sort((a, b) => a.path.localeCompare(b.path));
+    const found = await Promise.all(records.map(async (record): Promise<RecoveredAiEdit | undefined> => {
+      const aiEdits = unapprovedAiEdits(record), path = record.path;
+      if (!aiEdits || typeof path !== 'string' || this.sessions.has(path)) return undefined;
+      const old = isOldEngineRecovery(record);
+      let kind: 'file' | 'folder' | null | undefined;
+      try { kind = await this.storage.pathKind?.(path); } catch { kind = undefined; }
+      if (kind === null || kind === 'folder') return { path, aiEdits, state: 'missing' };
+      if (old) return { path, aiEdits, state: 'blocked' };
+      if (typeof record.intendedSaveHash === 'string') {
+        let diskHash: string | undefined;
+        try { diskHash = hash(await this.storage.read(path)); } catch { diskHash = undefined; }
+        if (diskHash !== undefined && savedAsIntended(record, diskHash)) return undefined;
+      }
+      return { path, aiEdits, state: 'replay' };
+    }));
+    return found.filter((item): item is RecoveredAiEdit => !!item).sort((a, b) => a.path.localeCompare(b.path));
   }
   /** True while any view of the session has composition, an unflushed draft or a running input task. */
   humanInputActive(sessionId: string): boolean { return !this.stableInput(sessionId); }
