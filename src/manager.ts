@@ -230,21 +230,6 @@ export function isOldEngineRecovery(record: unknown): record is RecoveryV2 | Rec
 export const savedAsIntended = (record: { intendedSaveHash?: unknown } | undefined, diskHash: string): boolean => typeof record?.intendedSaveHash === 'string' && record.intendedSaveHash === diskHash;
 /** What a recovery record with unsaved AI edits means for its closed document: 'replay' opening reapplies them, 'blocked' opening refuses, 'missing' no file is at the path. */
 export interface RecoveredAiEdit { path: string; aiEdits: number; state: 'replay' | 'blocked' | 'missing' }
-/** Edits that no person made and no explicit save approved. `undefined`: the record does not say who made an edit, so nothing can be claimed. */
-function pendingNonHumanEdits(actors: PersistedActors | undefined, actions: unknown[]): number | undefined {
-  const approved = new Set(actors?.approved ?? []);
-  let pending = (actors?.seed ?? []).filter(entry => !approved.has(entry.id)).length;
-  for (const action of actions) {
-    if (!action || typeof action !== 'object' || Array.isArray(action)) return undefined;
-    const item = action as { history?: unknown; commands?: unknown; actor?: { kind?: unknown } | null; editId?: unknown };
-    if (item.history === 'undo' || item.history === 'redo') continue;
-    if (!Array.isArray(item.commands) || !item.actor || typeof item.actor !== 'object' || typeof item.editId !== 'string') return undefined;
-    if (item.actor.kind === 'human') continue;
-    if (item.actor.kind !== 'ai' && item.actor.kind !== 'unknown') return undefined;
-    if (!approved.has(item.editId)) pending++;
-  }
-  return pending;
-}
 export function documentPath(input: string): string {
   if (typeof input !== 'string') throw new HwpHandsError('INVALID_PATH', L({ ko: '볼트 상대 경로를 사용하세요.', en: "Use a Vault-relative path." }));
   const path = input.replaceAll('\\', '/');
@@ -703,6 +688,8 @@ export class DocumentManager {
    * Reads what an earlier engine's record proves about the document on disk, without replaying or relabelling anything.
    * Only the format's own integrity is checked (hashes, chain, sizes); command names, plugin and schema versions are replay concerns.
    * Returns when the record is proven fully saved; every other outcome throws and the record stays where it is.
+   * Who made the edits does not matter: bytes the disk already holds cannot be lost, and an approved AI save writes its record before the
+   * approval, so the record on disk never shows it. The start notice calls this too, so both judge a record the same way.
    */
   private inspectOldEngineRecovery(record: RecoveryV2 | RecoveryV3, path: string, diskHash: string): void {
     const damaged = (): never => { throw new HwpHandsError('VERIFY_FAILED', L({ ko: '복구 기록 무결성 검사에 실패했습니다. 기존 기록을 보존했습니다.', en: "Recovery record integrity check failed. Existing records were preserved." })); };
@@ -710,7 +697,7 @@ export class DocumentManager {
     if (record.path !== path || typeof record.baseHash !== 'string' || !HASH_PATTERN.test(record.baseHash) || typeof record.seedHash !== 'string' || !HASH_PATTERN.test(record.seedHash)
       || typeof record.recordHash !== 'string' || !HASH_PATTERN.test(record.recordHash) || (record.intendedSaveHash !== undefined && (typeof record.intendedSaveHash !== 'string' || !HASH_PATTERN.test(record.intendedSaveHash)))
       || !Number.isInteger(record.seedBytes) || record.seedBytes < 1) return damaged();
-    let seedText: unknown, actions: unknown, actors: PersistedActors | undefined, truncatedTail = false;
+    let seedText: unknown, actionCount: number, truncatedTail = false;
     if (record.version === 3) {
       if (typeof record.tailHash !== 'string' || !HASH_PATTERN.test(record.tailHash) || typeof record.truncatedTail !== 'boolean' || !Array.isArray(record.actions)
         || !Number.isSafeInteger(record.sequence) || record.sequence !== record.actions.length) return damaged();
@@ -720,8 +707,8 @@ export class DocumentManager {
       let tail = header.recordHash;
       for (let index = 0; index < record.actions.length; index++) tail = createRecoveryV3Line(index + 1, tail, record.actions[index]).hash;
       if (record.tailHash !== tail) return damaged();
-      seedText = record.seed; actions = record.actions; truncatedTail = record.truncatedTail;
-      actors = record.actors === undefined ? undefined : validatePersistedActors(record.actors);
+      seedText = record.seed; actionCount = record.actions.length; truncatedTail = record.truncatedTail;
+      if (record.actors !== undefined) validatePersistedActors(record.actors);
     } else {
       if (typeof record.payloadHash !== 'string' || !HASH_PATTERN.test(record.payloadHash) || typeof record.payload !== 'string' || !Number.isInteger(record.payloadBytes) || record.payloadBytes < 1
         || !Number.isInteger(record.expandedBytes) || record.expandedBytes < 1 || record.expandedBytes > maxBytes || !Number.isInteger(record.actionCount) || record.actionCount < 0
@@ -739,18 +726,15 @@ export class DocumentManager {
       if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !('seed' in payload) || !('actions' in payload)) return damaged();
       const content = payload as { seed: unknown; actions: unknown; actors?: unknown };
       if (!Array.isArray(content.actions) || content.actions.length !== record.actionCount) return damaged();
-      seedText = content.seed; actions = content.actions;
-      actors = content.actors === undefined ? undefined : validatePersistedActors(content.actors);
+      seedText = content.seed; actionCount = content.actions.length;
+      if (content.actors !== undefined) validatePersistedActors(content.actors);
     }
     const seed = decodeBase64(seedText, 'seed');
     if (seed.byteLength !== record.seedBytes || hash(seed) !== record.seedHash) return damaged();
-    const list = actions as unknown[], pending = pendingNonHumanEdits(actors, list);
     // The disk must be what this record says was saved: the intended save, or a checkpoint that has no work left and already is the file.
-    const savedToDisk = (record.intendedSaveHash !== undefined && record.intendedSaveHash === diskHash) || (list.length === 0 && record.seedHash === diskHash);
+    const savedToDisk = savedAsIntended(record, diskHash) || (actionCount === 0 && record.seedHash === diskHash);
     if (truncatedTail) throw oldEngineBlocked(record, 'truncated-tail');
     if (!savedToDisk) throw oldEngineBlocked(record, 'not-proven-saved');
-    if (pending === undefined) throw oldEngineBlocked(record, 'edit-author-unknown');
-    if (pending > 0) throw oldEngineBlocked(record, 'pending-approval');
   }
   /** Moves a record that inspectOldEngineRecovery proved saved out of the active folder. Any failure leaves it active and opening blocked. */
   private async archiveOldEngineRecovery(record: RecoveryV2 | RecoveryV3, path: string, diskHash: string): Promise<{ pluginVersion: string; engineVersion: string; archive: string }> {
@@ -933,7 +917,7 @@ export class DocumentManager {
   }
   /**
    * Recovery records of documents that are not open and hold AI edits no person saved. Opening such a document replays them.
-   * Reads the records and, for same-engine records with a save marker, the document; nothing is opened, replayed, moved or removed.
+   * Reads the records and, for old-engine records and records with a save marker, the document; nothing is opened, replayed, moved or removed.
    * A record whose last save the disk already holds is left out. Any lookup or read failure counts as unknown: 'replay' (or 'blocked' for an old engine).
    */
   async recoveredAiEdits(maxBytes = 16 * 1024 * 1024): Promise<RecoveredAiEdit[]> {
@@ -945,7 +929,10 @@ export class DocumentManager {
       let kind: 'file' | 'folder' | null | undefined;
       try { kind = await this.storage.pathKind?.(path); } catch { kind = undefined; }
       if (kind === null || kind === 'folder') return { path, aiEdits, state: 'missing' };
-      if (old) return { path, aiEdits, state: 'blocked' };
+      if (old) {
+        try { this.inspectOldEngineRecovery(record, path, hash(await this.storage.read(path))); return undefined; }
+        catch { return { path, aiEdits, state: 'blocked' }; }
+      }
       if (typeof record.intendedSaveHash === 'string') {
         let diskHash: string | undefined;
         try { diskHash = hash(await this.storage.read(path)); } catch { diskHash = undefined; }
