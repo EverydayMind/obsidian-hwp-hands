@@ -1,3 +1,5 @@
+import { applyParagraphFormat } from './applyParagraphFormat';
+import { replacementSpans, rangeShapes, verifyShapes, type ReplacementRanges } from './replacementRanges';
 import { LT, L } from './i18n/locale';
 import { scriptCategory } from './font-language';
 import init, { HwpDocument } from '@rhwp/core';
@@ -43,7 +45,7 @@ type RawLayoutTextRun = {
   charStart?: number; parentParaIdx?: number; cellPath?: Target['cellPath'];
 };
 type RawLayoutControls = { controls?: Array<Record<string, unknown>> };
-type StructuralModel = { starts: number[]; lists: CursorList[]; byListId: Map<number, CursorList> };
+type StructuralModel = { starts: number[]; lists: CursorList[]; byListId: Map<number, CursorList>; byHost?: Map<string, CursorList> };
 /** HWP table caption directions as the engine numbers them. */
 const TABLE_CAPTION_DIRECTIONS: Readonly<Record<number, 'Left' | 'Right' | 'Top' | 'Bottom'>> = { 0: 'Left', 1: 'Right', 2: 'Top', 3: 'Bottom' };
 function signedInteger(value: number, label: string, limit = Number.MAX_SAFE_INTEGER): void {
@@ -217,11 +219,19 @@ export class RhwpEngine {
   }
   private inferContainerKinds(target: Target, model: StructuralModel): ContainerKind[] {
     if (!target.cellPath?.length) return [];
+    if (!model.byHost) {
+      model.byHost = new Map();
+      for (const item of model.lists) {
+        const key = [item.hostListId, item.sectionIndex, item.hostPara, item.controlIndex, item.cellIndex].join(':');
+        // Match the first list, as Array.find did even for duplicate keys.
+        if (!model.byHost.has(key)) model.byHost.set(key, item);
+      }
+    }
     const kinds: ContainerKind[] = [];
     let listId = 0;
     let paragraph = target.paragraph;
     for (const step of target.cellPath) {
-      const list = model.lists.find(item => item.hostListId === listId && item.sectionIndex === target.section && item.hostPara === paragraph && item.controlIndex === step.controlIndex && item.cellIndex === step.cellIndex);
+      const list = model.byHost.get([listId, target.section, paragraph, step.controlIndex, step.cellIndex].join(':'));
       if (!list) return target.containerKinds ?? [];
       kinds.push(list.isCell ? 'tableCell' : 'textBox');
       listId = list.listId;
@@ -270,7 +280,20 @@ export class RhwpEngine {
   }
   objects(model = this.structuralModel(), includeDetails = true): DocumentObject[] {
     const controls = parsed<RawControl[]>(this.document.getControls());
-    return parsed<RawObject[]>(this.document.getObjects()).map(object => {
+    const objects = parsed<RawObject[]>(this.document.getObjects());
+    // RHWP enumerates some nested pictures only as controls. Verify their kind with
+    // the typed getter before exposing them to queries (gso can also be a shape).
+    const known = new Set(objects.map(o => [o.listId, o.para, o.controlIndex].join(':')));
+    if (includeDetails) for (const control of controls) {
+      if (control.ctrlId !== 'gso' || known.has([control.list, control.para, control.controlIndex].join(':'))) continue;
+      const address = this.controlAddress(control, model);
+      if (!address.cellPath?.length) continue;
+      try {
+        const props = parsed<PictureProperties>(this.document.getCellPicturePropertiesByPath(address.section, address.paragraph, JSON.stringify(address.cellPath), control.controlIndex));
+        if (props.width && props.height) objects.push({kind:'picture',listId:control.list,para:control.para,controlIndex:control.controlIndex,anchored:true});
+      } catch { /* Not a picture. */ }
+    }
+    return objects.map(object => {
       const address = this.objectAddress(object, model, controls);
       const result: DocumentObject = { ...object, address, anchor: address, nodePath: `${nodePath(address)}/ctrl[${object.controlIndex}]` };
       if (!includeDetails) return result;
@@ -1603,6 +1626,10 @@ export class RhwpEngine {
   private pageLayout(page: number, model: StructuralModel): PageLayout {
     integer(page, 'page', this.pages() - 1);
     const info = parsed<PageInfo>(this.document.getPageInfo(page));
+    const hidden = parsed<{ hides?: { hidePageNum?: boolean }[] }>(this.document.getPageHidesOnPage(page)).hides?.at(-1)?.hidePageNum;
+    const numbering = parsed<{ exists?: boolean; format?: number }>(this.document.getPageNumberPosition(info.sectionIndex));
+    if (typeof hidden === 'boolean') info.pageNumberHidden = hidden;
+    if (numbering.exists && typeof numbering.format === 'number') info.pageNumberFormat = numbering.format;
     const storyParagraphs = (this.paragraphList(true, true, model) as Array<Paragraph | StoryParagraph>)
       .filter((paragraph): paragraph is StoryParagraph => paragraph.address.kind !== 'body');
     const rawText = parsed<{ runs?: RawLayoutTextRun[] }>(this.document.getPageTextLayout(page));
@@ -1641,6 +1668,8 @@ export class RhwpEngine {
       type: String(raw.type), x: Number(raw.x), y: Number(raw.y), width: Number(raw.w), height: Number(raw.h),
       section: Number(raw.secIdx), paragraph: Number(raw.paraIdx), controlIndex: Number(raw.controlIdx),
       plane: Number(raw.plane ?? 0), zOrder: Number(raw.zOrder ?? 0), stableIndex: Array.isArray(raw.stableIndex) ? raw.stableIndex as number[] : [],
+      ...(raw.type === 'table' && typeof raw.parentParaIdx === 'number' ? { parentParaIdx: raw.parentParaIdx } : {}),
+      ...(raw.type === 'table' && Array.isArray(raw.cellPath) ? { cellPath: raw.cellPath as Target['cellPath'] } : {}),
       ...(typeof raw.wrap === 'string' ? { wrap: raw.wrap } : {}),
       ...(Array.isArray(raw.cells) ? { cells: raw.cells.map(cell => {
         const value = cell as Record<string, unknown>;
@@ -1649,7 +1678,35 @@ export class RhwpEngine {
     }));
     return { page, info, runs: textRuns, textRuns, controls };
   }
-  layout(page: number): PageLayout { return this.pageLayout(page, this.structuralModel()); }
+  layout(page: number): PageLayout {
+    const result = this.pageLayout(page, this.memoized('layoutModel', () => this.structuralModel()));
+    // PAGE controls are spaces in getPageTextLayout. Read the actual displayed
+    // runs without changing source offsets or exposing layer resources.
+    if (result.info.pageNumberFormat === undefined && !result.info.pageNumberHidden &&
+        result.runs.some(r => r.paraIdx === 0xffff_ffff)) {
+      type Layer = {
+        groupKind?: { kind: string }; children?: Layer[]; child?: Layer;
+        ops?: { type: string; displayText?: string; text?: string }[];
+      };
+      const text = { header: '', footer: '' };
+      function visit(layer: Layer, story?: keyof typeof text) {
+        const kind = layer.groupKind?.kind;
+        if (kind === 'header' || kind === 'footer') story = kind;
+        if (story) {
+          if (kind === 'textLine' && text[story]) text[story] += '\n';
+          for (const op of layer.ops ?? [])
+            if (op.type === 'textRun') text[story] += op.displayText ?? op.text ?? '';
+        }
+        if (layer.child) visit(layer.child, story);
+        for (const child of layer.children ?? []) visit(child, story);
+      }
+      try {
+        visit(parsed<{ root: Layer }>(this.document.getPageLayerTreeWithProfile(page, 'screen', true, true)).root);
+        if (text.header || text.footer) result.headerFooterText = text;
+      } catch { /* Keep ordinary layout available when the display layer is unavailable. */ }
+    }
+    return result;
+  }
   export(format: Format, fileName?: string): Uint8Array {
     const output = this.exportWithReport(format, fileName);
     if (output.contentLoss.count > 0) throw new HwpHandsError('CONTENT_LOSS', L({ ko: '엔진이 저장 시 내용 손실을 보고했습니다.', en: "The engine reported content loss during saving." }), output.contentLoss);
@@ -1782,7 +1839,7 @@ export class RhwpEngine {
     if (address.kind === 'headerFooter') return checked(this.document.deleteTextInHeaderFooter(address.section, address.isHeader, address.applyTo, address.paragraph, offset, count));
     return checked(this.document.deleteTextInFootnote(address.section, address.anchor.paragraph, address.controlIndex, address.paragraph, offset, count));
   }
-  private replace(t: TextTarget, value: string, expectedText?: string, preserveFormatting = false, normalizeFormAnswer = false, rewriteFormatting = false, rewriteVersion?: string): Record<string, Json> {
+  private replace(t: TextTarget, value: string, expectedText?: string, preserveFormatting = false, normalizeFormAnswer = false, rewriteFormatting = false, rewriteVersion?: string, ranges?: ReplacementRanges): Record<string, Json> {
     text(value); const p = this.paragraphAt(t);
     if (typeof preserveFormatting !== 'boolean') throw new HwpHandsError('INVALID_ARGUMENT', 'preserveFormatting must be boolean.');
     if (typeof normalizeFormAnswer !== 'boolean' || (normalizeFormAnswer && (p.address.kind !== 'body' || !p.address.cellPath?.length || p.address.containerKinds?.includes('textBox')))) throw new HwpHandsError('INVALID_ARGUMENT', L({ ko: '양식 답안 정리는 표 셀 문단에서만 지원합니다.', en: "Form answer normalization is supported only in table-cell paragraphs." }));
@@ -1790,6 +1847,8 @@ export class RhwpEngine {
     if (typeof rewriteFormatting !== 'boolean') throw new HwpHandsError('INVALID_ARGUMENT', 'rewriteFormatting must be boolean.');
     if ((!rewriteFormatting && rewriteVersion !== undefined) || (rewriteFormatting && rewriteVersion !== REWRITE_DIFF_VERSION))
       throw new HwpHandsError('INVALID_ARGUMENT', L({ ko: '지원하지 않는 재작성 알고리즘 버전입니다.', en: "Unsupported rewrite algorithm version." }));
+    if (ranges !== undefined && (!preserveFormatting || rewriteFormatting || normalizeFormAnswer || expectedText === undefined))
+      throw new HwpHandsError('INVALID_ARGUMENT', 'ranges requires expectedText and preserveFormatting only.');
     if (rewriteFormatting) {
       if (expectedText === undefined || preserveFormatting || normalizeFormAnswer || p.address.kind !== 'body' || p.address.cellPath?.length || !p.text
         // eslint-disable-next-line no-control-regex -- Replacement text must reject control characters.
@@ -1829,7 +1888,9 @@ export class RhwpEngine {
       if (expanded(actualRuns).some((id, index) => id !== expectedIds[index])) throw new HwpHandsError('VERIFY_FAILED', L({ ko: '재작성 결과의 글자 서식이 다릅니다.', en: "Rewritten character formatting differs." }));
       return { ok: true };
     }
-    // Preserve unchanged runs and anchored controls by applying only the minimal text difference.
+    const spans = ranges === undefined ? undefined : replacementSpans(p.text, value, ranges);
+    if (spans && p.text === value) return { ok: true };
+    // Without explicit ranges, preserve unchanged runs by applying only the minimal text difference.
     const oldChars = Array.from(p.text), newChars = Array.from(value);
     let start = 0, tail = 0;
     while (start < oldChars.length && start < newChars.length && oldChars[start] === newChars[start]) start++;
@@ -1843,13 +1904,17 @@ export class RhwpEngine {
     type ShapeRun = { startOffset: number; endOffset: number; charShapeId: number };
     let restore: ShapeRun[] | undefined;
     const address = p.address;
-    if (preserveFormatting && (removed || inserted)) {
-      if (address.kind !== 'body' || address.containerKinds?.includes('textBox')) {
+    const box = address.kind === 'body' && address.containerKinds?.includes('textBox');
+    const readRuns = (length: number) => parsed<ShapeRun[]>(address.kind === 'body' && address.cellPath?.length
+      ? this.document.getCharShapeRunsInCellByPath(address.section, address.paragraph, JSON.stringify(address.cellPath), 0, length)
+      : this.document.getCharShapeRuns(address.section, address.paragraph, 0, length));
+    if (preserveFormatting && (removed || inserted || ranges !== undefined)) {
+      if (box && address.kind === 'body' && address.cellPath?.length !== 1)
+        throw new HwpHandsError('INVALID_ARGUMENT', 'Nested text box.', { reason: 'container_depth' });
+      if (address.kind !== 'body') {
         throw new HwpHandsError('INVALID_ARGUMENT', L({ ko: '서식 보존 치환은 본문과 표 셀에서만 지원합니다.', en: "Formatting-preserving replacement is supported only in body paragraphs and table cells." }), { reason: 'format-preservation' });
       }
-      const runs = parsed<ShapeRun[]>(address.cellPath?.length
-        ? this.document.getCharShapeRunsInCellByPath(address.section, address.paragraph, JSON.stringify(address.cellPath), 0, p.length)
-        : this.document.getCharShapeRuns(address.section, address.paragraph, 0, p.length));
+      const runs = readRuns(p.length);
       let covered = 0;
       for (const run of runs) {
         if (run.startOffset !== covered || run.endOffset <= covered || run.endOffset > p.length || !Number.isSafeInteger(run.charShapeId) || run.charShapeId < 0)
@@ -1857,26 +1922,28 @@ export class RhwpEngine {
         covered = run.endOffset;
       }
       if (covered !== p.length) throw new HwpHandsError('INVALID_ARGUMENT', L({ ko: '원래 글자 서식 범위가 불완전합니다.', en: "Original character formatting ranges are incomplete." }), { reason: 'format-preservation' });
-      const cut = (from: number, to: number, shift = 0): ShapeRun[] => runs.filter(run => run.startOffset < to && run.endOffset > from)
-        .map(run => ({ ...run, startOffset: Math.max(from, run.startOffset) + shift, endOffset: Math.min(to, run.endOffset) + shift }));
-      const replaced = cut(start, start + removed);
-      if (inserted && removed !== inserted && new Set(replaced.map(run => run.charShapeId)).size > 1)
+      restore = rangeShapes(runs, spans, { start, removed, inserted }, () => {
         throw new HwpHandsError('INVALID_ARGUMENT', L({ ko: '길이가 달라지는 혼합 서식 치환은 서식을 안전하게 대응시킬 수 없습니다. 같은 서식의 문구 단위로 나누어 수정하세요.', en: "Length-changing mixed-format replacements cannot safely map formatting. Split the edit into phrases with uniform formatting." }), { reason: 'format-preservation', kind: 'mixed-length' });
-      // Equal-length replacements keep each original position's complete native shape.
-      // A length change inherits the replaced span's single shape; pure insertion uses the left neighbour (right at paragraph start).
-      const inherited = replaced[0]?.charShapeId ?? runs.find(run => run.startOffset <= Math.max(0, start - 1) && run.endOffset > Math.max(0, start - 1))?.charShapeId;
-      restore = [...cut(0, start),
-        ...(inserted === removed ? replaced : inserted && inherited !== undefined ? [{ startOffset: start, endOffset: start + inserted, charShapeId: inherited }] : []),
-        ...cut(start + removed, p.length, inserted - removed)];
+      });
     }
-    if (removed) this.remove(t, start, removed);
-    const added = newChars.slice(start, newChars.length - tail).join('');
-    if (added) this.insert(t, start, added);
+    if (spans && ranges) {
+      for (let i = spans.length - 1; i >= 0; i--) {
+        const span = spans[i];
+        this.remove(t, span.start, span.removed);
+        if (ranges[i].text) this.insert(t, span.start, ranges[i].text);
+      }
+    } else {
+      if (removed) this.remove(t, start, removed);
+      const added = newChars.slice(start, newChars.length - tail).join('');
+      if (added) this.insert(t, start, added);
+    }
     if (restore?.length && address.kind === 'body') {
       checked(address.cellPath?.length
         ? this.document.setCharShapeRunsInCellByPath(address.section, address.paragraph, JSON.stringify(address.cellPath), 0, newChars.length, JSON.stringify(restore))
         : this.document.setCharShapeRuns(address.section, address.paragraph, 0, newChars.length, JSON.stringify(restore)));
     }
+    if (restore && (box || ranges) && address.kind === 'body')
+      verifyShapes(this.paragraph(address).text, value, restore, value ? readRuns(newChars.length) : []);
     if (normalizeFormAnswer && value && address.kind === 'body') this.normalizeFormAnswer(address, 0, Array.from(value).length);
     return { ok: true };
   }
@@ -2361,23 +2428,28 @@ export class RhwpEngine {
     if (!target || typeof target !== 'object' || target.cellPath?.length) throw new HwpHandsError('INVALID_ARGUMENT', 'Table structure and properties commands require a root-body table address.');
     this.validateTarget(target);
     integer(target.control, 'control');
-    const table = this.tables().find(candidate => candidate.section === target.section && candidate.paragraph === target.paragraph && candidate.control === target.control);
+    const table = this.tables().find(candidate => !candidate.address.cellPath?.length && candidate.section === target.section && candidate.paragraph === target.paragraph && candidate.control === target.control);
     if (!table) throw new HwpHandsError('INVALID_ARGUMENT', 'The addressed table no longer exists. Query the document structure again.');
     return table;
   }
-  /** Rendered-page evidence for floating pictures/shapes over a root table. Missing geometry is explicit. */
+  /** Rendered-page evidence for floating pictures/shapes over a table. Missing geometry is explicit. */
   tableCoverage(target: Target & { control: number }): { coveredCellIndices: number[]; complete: boolean } {
-    const table = this.tableForTarget(target), floating = new Set(['picture', 'image', 'shape', 'group', 'ole', 'textbox']);
+    this.validateTarget(target);
+    integer(target.control, 'control');
+    const parent = target.cellPath?.length ? this.paragraph(target).address : target;
+    const table = this.tables().find(t => t.control === target.control && nodePath(t.address) === nodePath(parent));
+    if (!table) throw new HwpHandsError('INVALID_ARGUMENT', 'Unknown table address.');
+    const floating = new Set(['picture', 'image', 'shape', 'group', 'ole', 'textbox']);
     const objects = this.objects();
     if (!objects.some(object => floating.has(object.kind.toLowerCase())))
       return { coveredCellIndices: [], complete: true };
-    type Box = { pageIndex?: unknown };
+    type Box = Record<string, unknown>;
     let boxes: Box[];
     try {
       boxes = parsed<Box[]>(this.document.getTableCellBboxesByPath(target.section, target.paragraph,
-        JSON.stringify([{ controlIndex: target.control, cellIndex: 0, cellParaIndex: 0 }])));
+        JSON.stringify([...(target.cellPath ?? []), { controlIndex: target.control }])));
     } catch { return { coveredCellIndices: [], complete: false }; }
-    if (!Array.isArray(boxes) || !boxes.length || boxes.some(box => !Number.isSafeInteger(box.pageIndex) || (box.pageIndex as number) < 0 || (box.pageIndex as number) >= this.pages()))
+    if (!Array.isArray(boxes) || !boxes.length || boxes.some(box => !box || !Number.isSafeInteger(box.pageIndex) || (box.pageIndex as number) < 0 || (box.pageIndex as number) >= this.pages()))
       return { coveredCellIndices: [], complete: false };
     const covered = new Set<number>(), seen = new Set<number>();
     let complete = true;
@@ -2385,11 +2457,13 @@ export class RhwpEngine {
       let controls: Array<Record<string, unknown>>;
       try { controls = parsed<RawLayoutControls>(this.document.getPageControlLayout(page)).controls ?? []; }
       catch { complete = false; continue; }
-      const matching = controls.filter(item => item.type === 'table' && item.secIdx === target.section && item.paraIdx === target.paragraph && item.controlIdx === target.control);
+      // Nested layout entries can reuse the root indices. Use the path-specific native boxes directly.
+      const matching = target.cellPath?.length ? [{ cells: boxes.filter(box => box.pageIndex === page) }]
+        : controls.filter(item => item.type === 'table' && !item.cellPath && item.secIdx === target.section && item.paraIdx === target.paragraph && item.controlIdx === target.control);
       if (!matching.length) { complete = false; continue; }
       const candidates = controls.filter(item => {
         if (typeof item.type !== 'string' || !floating.has(item.type.toLowerCase())) return false;
-        const matches = objects.filter(object => !object.address.cellPath?.length && object.address.section === item.secIdx
+        const matches = objects.filter(object => !item.cellPath && !object.address.cellPath?.length && object.address.section === item.secIdx
           && object.address.paragraph === item.paraIdx && object.controlIndex === item.controlIdx);
         // The layout's wrap value may be cached after a z-order edit; a uniquely addressed model object is current.
         const properties = matches.length === 1 ? matches[0].properties : undefined;
@@ -2401,7 +2475,8 @@ export class RhwpEngine {
         for (const raw of item.cells) {
           const box = raw as Record<string, unknown>, cell = table.cells.find(value => value.row === box.row && value.col === box.col);
           const coords = [box.x, box.y, box.w, box.h];
-          if (!cell || coords.some(value => typeof value !== 'number' || !Number.isFinite(value)) || (box.w as number) <= 0 || (box.h as number) <= 0) { complete = false; continue; }
+          if (!cell || (target.cellPath?.length && (cell.index !== box.cellIdx || cell.rowSpan !== box.rowSpan || cell.colSpan !== box.colSpan))
+            || coords.some(value => typeof value !== 'number' || !Number.isFinite(value)) || (box.w as number) <= 0 || (box.h as number) <= 0) { complete = false; continue; }
           seen.add(cell.index);
           for (const object of candidates) {
             const geometry = [object.x, object.y, object.w, object.h];
@@ -2761,6 +2836,7 @@ export class RhwpEngine {
     // so the queries that follow every key do not rebuild them from the engine.
     const typed = this.mutating ? undefined : this.typedRootTarget(c);
     const kept = typed && this.memo.has('roots') ? new Map(this.memo) : undefined;
+    kept?.delete('layoutModel');
     const countBefore = typed ? this.document.getParagraphCount(typed.section) : -1;
     let done = false;
     this.mutating++; this.memo.clear();
@@ -2809,7 +2885,7 @@ export class RhwpEngine {
       case 'insertTab': return this.insert(c.target, c.offset, '\t');
       case 'pasteHtml': return this.pasteHtml(c.target, c.offset, c.html);
       case 'deleteText': return this.remove(c.target, c.offset, c.count);
-      case 'replaceParagraph': return this.replace(c.target, c.text, c.expectedText, c.preserveFormatting, c.normalizeFormAnswer, c.rewriteFormatting, c.rewriteVersion);
+      case 'replaceParagraph': return this.replace(c.target, c.text, c.expectedText, c.preserveFormatting, c.normalizeFormAnswer, c.rewriteFormatting, c.rewriteVersion, c.ranges);
       case 'replaceRange': return this.replaceRange(c.start, c.end, c.text);
       case 'deleteRange': return this.deleteRange(c.start, c.end, c.deleteAnchoredContent ?? false);
       case 'splitParagraph': return this.splitParagraphAt(c.target, c.offset, c.verifyRewriteFormatting);
@@ -2819,6 +2895,9 @@ export class RhwpEngine {
       case 'replaceText':
         text(c.query); text(c.replacement); if (!c.query) throw new HwpHandsError('INVALID_ARGUMENT', L({ ko: '치환 검색어가 비어 있습니다.', en: "The replacement search query is empty." }));
         return checked(d.replaceAll(c.query, c.replacement, c.caseSensitive ?? false));
+      case 'applyParagraphFormat':
+        rejectUnknownKeys(objectRecord(c, c.type), ['type', 'section', 'index', 'styleId', 'paraShapeId', 'charShapeId'], c.type);
+        return applyParagraphFormat(d, c, checked);
       case 'insertParagraph':
         integer(c.section, 'section', d.getSectionCount() - 1); integer(c.index, 'index', d.getParagraphCount(c.section)); text(c.text);
         if (c.like !== undefined && c.like !== 'previous' && c.like !== 'next') throw new HwpHandsError('INVALID_ARGUMENT', "like must be 'previous' or 'next'.");

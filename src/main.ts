@@ -268,6 +268,7 @@ export default class HwpHandsPlugin extends Plugin { addCommand(command: Command
       approveFormatException: (request, signal) => new Promise(resolve => new FormatExceptionModal(this.app, request, resolve, signal).open()),
       reveal: (path, target) => this.revealDocument(path, target),
       ...(this.settings.agentEditTools === true ? { marks: this.editMarks, edit: {
+        pictures: { configDir: () => this.app.vault.configDir, read: (path,max) => new VaultStorage(this.app.vault, this.manifest.dir ?? '').readBounded(path,max) },
         transaction: (path, commands, options, actorId, signal) => this.manager.transactionFromAi(path, commands, options, actorId, signal),
         undo: (path, options, signal) => this.manager.undoFromAi(path, options, signal),
         pendingEdits: sessionId => this.manager.pendingActorEdits(sessionId),

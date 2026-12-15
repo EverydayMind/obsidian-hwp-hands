@@ -177,6 +177,7 @@ export type StructurePage =
   | { state: State; collection: 'stories'; offset: number; limit: number; total: number; items: DocumentStory[] }
   | { state: State; collection: 'bookmarks'; offset: number; limit: number; total: number; items: Bookmark[] };
 export interface PageInfo {
+  pageNumberHidden?: boolean; pageNumberFormat?: number;
   pageIndex: number; pageNumber: number; width: number; height: number; sectionIndex: number;
   marginLeft: number; marginRight: number; marginTop: number; marginBottom: number;
   marginHeader: number; marginFooter: number; bodyLeft: number; bodyRight: number;
@@ -194,10 +195,15 @@ export interface LayoutTextRun {
 }
 export interface LayoutCell { x: number; y: number; width: number; height: number; row: number; col: number; rowSpan: number; colSpan: number; cellIndex: number }
 export interface LayoutControl {
+  parentParaIdx?: number; cellPath?: CellStep[];
   type: string; x: number; y: number; width: number; height: number; section: number; paragraph: number;
   controlIndex: number; plane: number; zOrder: number; stableIndex: number[]; wrap?: string; cells?: LayoutCell[];
 }
-export interface PageLayout { page: number; info: PageInfo; runs: LayoutTextRun[]; textRuns: LayoutTextRun[]; controls: LayoutControl[] }
+export interface PageLayout {
+  page: number; info: PageInfo; runs: LayoutTextRun[]; textRuns: LayoutTextRun[]; controls: LayoutControl[];
+  /** Displayed story runs when available for pages without a numbering position. */
+  headerFooterText?: { header: string; footer: string };
+}
 export interface FormattingModel {
   pageSelection: number[]; styles: StyleDefinition[]; numbering: NumberingDefinition[]; bullets: BulletDefinition[];
   sections: SectionPageSettings[]; paragraphs: ParagraphFormatting[]; objects: DocumentObject[];
@@ -306,13 +312,15 @@ export type Command =
   | { type: 'insertTab'; target: TextTarget; offset: number }
   | { type: 'pasteHtml'; target: TextTarget; offset: number; html: string }
   | { type: 'deleteText'; target: TextTarget; offset: number; count: number }
-  | { type: 'replaceParagraph'; target: TextTarget; text: string; expectedText?: string; preserveFormatting?: boolean; normalizeFormAnswer?: boolean; rewriteFormatting?: boolean; rewriteVersion?: 'myers-codepoint-v1' }
+  /** ranges uses sorted, non-overlapping UTF-16 spans [start,end) in expectedText. Requires preserveFormatting. */
+  | { type: 'replaceParagraph'; target: TextTarget; text: string; expectedText?: string; preserveFormatting?: boolean; ranges?: { start: number; end: number; text: string }[]; normalizeFormAnswer?: boolean; rewriteFormatting?: boolean; rewriteVersion?: 'myers-codepoint-v1' }
   | { type: 'replaceRange'; start: TextPosition; end: TextPosition; text: string }
   | { type: 'deleteRange'; start: TextPosition; end: TextPosition; deleteAnchoredContent?: boolean }
   | { type: 'splitParagraph'; target: TextTarget; offset: number; verifyRewriteFormatting?: boolean }
   | { type: 'mergeParagraph'; target: TextTarget }
   | { type: 'deleteParagraphAt'; target: TextTarget }
   | { type: 'replaceText'; query: string; replacement: string; caseSensitive?: boolean }
+  | { type: 'applyParagraphFormat'; section: number; index: number; styleId: number; paraShapeId: number; charShapeId: number }
   | { type: 'insertParagraph'; section: number; index: number; text: string; like?: 'previous' | 'next' }
   | { type: 'insertCellParagraph'; target: Target; position: 'before' | 'after'; text: string; expectedText: string }
   | { type: 'deleteParagraph'; section: number; index: number }
@@ -465,6 +473,8 @@ export interface HwpHandsApiV1 {
 }
 export type ErrorCode = 'INVALID_PATH' | 'NOT_FOUND' | 'INVALID_ARGUMENT' | 'REVISION_CONFLICT' | 'FILE_CONFLICT' | 'UNSAVED_CHANGES' | 'CONTENT_LOSS' | 'VERIFY_FAILED' | 'ENGINE_ERROR' | 'CANCELLED' | 'CLOSED';
 export class HwpHandsError extends Error {
+  /** Rollback status on VERIFY_FAILED: `true` if DocumentManager restored pre-call state, `false` if unrecoverable side effects may remain, or omitted if unmarked. */
+  declare readonly restored?: boolean;
   constructor(public readonly code: ErrorCode, message: string, public readonly details?: unknown) { super(message); this.name = 'HwpHandsError'; }
 }
 

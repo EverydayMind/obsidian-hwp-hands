@@ -1,9 +1,24 @@
+import { formatAcceptedBy } from '../i18n/plan-fields';
+import { planControlIssue, type PlanTextOperation } from './planControlIssue';
+import { planOperationShapeMessage, type PlanProblem } from './planShapeIssue';
+import planSchema from '../../contracts/agentinterop/edit-plan-v1.3/plan-edits.input.json'
+import hostPlanSchema from '../../contracts/agentinterop/edit-plan-v1.3/plan-edits-at.input.json'
+import {editPlanProblem} from '../../contracts/agentinterop/edit-plan-v1.3/validate'
 import { L as select, LT as selectLazy, getLocale, type Locale } from '../i18n/locale';
 import type { Json } from '../api';
 type JsonObject = { [key: string]: Json };
 const MAX_BLOCKS = 80, MAX_MATCHES = 20, both = (pair: { ko: string | string[]; en: string | string[] }): string[] => [pair.ko, pair.en].flat(), dedupe = (...items: (string | string[])[]): string[] => [...new Set(items.flatMap(item => item))];
+export const isPlanTool = (name: unknown) => name === 'plan_edits' || name === 'plan_edits_at';
 export function createToolCatalog(locale: Locale = getLocale()) {
 const L = <T>(pair: { ko: T; en: T }): T => select(pair, locale);
+function describePairs(schema: typeof planSchema | typeof hostPlanSchema) {
+  const copy = structuredClone(schema);
+  const pairs = copy.properties.operations.items.properties.pairs;
+  Object.assign(pairs, { description: L({ ko: 'toc_pages일 때. 목차 항목과 본문 제목의 짝. 새 쪽 번호는 도구가 조판에서 정한다.', en: "For toc_pages. Pairs of a contents entry and a body heading. The tool sets the new page numbers from layout." }) });
+  Object.assign(pairs.items.properties.entry, { description: L({ ko: '목차 항목 글의 앞부분(끝의 쪽 번호 제외). 쪽 번호가 아니다.', en: "Start of the contents entry text (without its trailing page number). Not a page number." }) });
+  Object.assign(pairs.items.properties.heading, { description: L({ ko: '짝지을 본문 제목 글의 앞부분. 생략하면 목차 항목의 제목을 기준으로 찾는다. 쪽 번호가 아니다.', en: "Start of the body heading text to pair with. If omitted, the tool searches using the contents entry title. Not a page number." }) });
+  return copy;
+}
 const RESOURCE_TYPES = ['.hwp', '.hwpx'];
 const meta = (extra: JsonObject = {}): JsonObject => ({ 'dev.agentinterop/effect': 'read', 'dev.agentinterop/group': 'core', 'dev.agentinterop/resourceTypes': RESOURCE_TYPES, 'dev.agentinterop/maxResultChars': 12000, ...extra });
 const PATH = { type: 'string', minLength: 1, maxLength: 4096, description: L({ ko: 'Vault 안의 .hwp 또는 .hwpx 경로.', en: "Path to a .hwp or .hwpx document in the Vault." }) };
@@ -50,9 +65,17 @@ const DESCRIPTOR_TOOLS: JsonObject[] = [
 ];
 // Korean keywords match as substrings, so they carry the particle that separates 표 from words such as 목표.
 // English keywords match on word boundaries (plurals included), so "table" covers every English phrasing.
+const ROW_KEYWORDS = both({ ko: [' 행을 지우', ' 행 지우', ' 행을 삭제', ' 행 삭제', ' 행을 추가', ' 행 추가', ' 행을 넣', ' 행 넣'], en: ['row'] });
 const TABLE_KEYWORDS = both({ ko: ["표 2", "표에서", "표를", "표의", "표에", "표 수정", "표 삽입", "새 표", "표 추가", "표 하나", "표 만들", "표 넣", "표의 문장", "표의 문단", "셀", " 표로", " 표는", " 표도", " 표와", " 표 형식"], en: ["table", "cell"] });
 const sessionMeta = (group = 'text', keywords = dedupe(both({ ko: ['문단', '고쳐', '고칠', '바꾸', '바꿔', '바꿀', '바꾼', '수정', '추가', '삽입', '삭제', '지워', '지울', '지운', '되돌', '변경', '교체', '치환', '넣', '손봐', '손보'], en: ['paragraph', 'replace', 'edit', 'add', 'insert', 'delete', 'remove', 'change', 'revise', 'revision', 'correct'] }))): JsonObject => ({ ...meta(), 'dev.agentinterop/effect': 'session', 'dev.agentinterop/group': group, 'dev.agentinterop/keywords': dedupe(...keywords) });
 const EDIT_TOOLS: JsonObject[] = [
+ { name:'plan_edits',title:L({ko:'한글 편집 계획: 문단·표 칸·양식 칸·체크·그림 넣기·바꾸기·지우기·번호 다시 매기기·목차 쪽·견본 서식',en:'Plan HWP edits: paragraphs, table cells, form cells, checks, insert/replace/delete pictures, renumber, TOC pages, sample format'}),description:L({ko:'작업본만 편집한다. resolve에 operations를 보내고 모호하면 plan_id와 choices로 고른다. cursor로 전 쪽을 읽은 뒤 모두 resolved이면 apply와 plan_id로 한 번 승인받는다. table_set은 머리글 행 칸의 글(column)로 열을 찾고, match.equals와 같은 글이 든 칸의 행을 찾아 set의 열에 쓴다. 같은 번호가 여러 표와 본문 참조에 나오면 한 renumber가 모두 바꾼다. form_set은 라벨 오른쪽 또는 아래 칸에 글을 쓰고 check_set은 옵션의 체크 글자를 켜거나 끈다. insert_picture는 anchor 뒤에 Vault image를 넣고 replace_picture와 delete_picture는 picture로 지목한 본문 그림을 교체하거나 지운다. nth는 사용자가 순번을 정했거나 choices로 확인했을 때 쓴다. overwrite는 기존 값을 바꾸라는 요청일 때(예: 지난 양식 사본을 새 자료로 채우기) true로 쓴다. 승인 창이 원래 값과 새 값을 보인다. 실패하면 자동 반복하지 않는다. renumber는 map의 from 번호를 본문 문단과 표 칸 전체에서 원문 기준으로 한꺼번에 to로 바꾸거나, prefix 뒤 번호를 크기 순으로 start부터 다시 매긴다. toc_pages는 단독으로 보내며 pairs 또는 auto:true로 목차 항목의 쪽 번호를 rhwp 조판 추정값으로 고친다. 다시 확인하려면 같은 toc_pages를 다시 resolve한다. insert_like는 like로 시작하는 문단과 같은 서식으로 anchor 뒤에 문단을 넣는다. 바꿀 것이 없으면 unchanged다.',en:'Working copy only. Resolve operations, use plan_id and choices for ambiguity, read all cursor pages, then apply by plan_id once all resolve. table_set finds columns by header-row text (column) and the row whose cell equals match.equals, then writes set. One renumber changes a number in all table cells and body text. form_set fills the cell right of or below a label. check_set toggles an option glyph. insert_picture adds a Vault image after anchor. replace_picture/delete_picture swap or remove the chosen body picture. Use nth for user-given or choices-confirmed order. Set overwrite true when asked to replace values (e.g. refilling a form copy). Approval shows old and new values. Never automatically retry. renumber applies map at once or renumbers numbers after prefix by value from start. Run toc_pages alone with pairs or auto:true to set TOC page numbers from rhwp layout; resolve again to recheck. insert_like inserts after anchor in the format of the paragraph starting with like. unchanged: nothing to change.'}), inputSchema:describePairs(planSchema),annotations:{readOnlyHint:false,destructiveHint:false},_meta:sessionMeta('plan', both({ ko: ['한꺼번에', '일괄', '여러 곳', '모두 고쳐', '편집 계획', '양식', '신청서', '기재', '서식 채우기', '그림 넣', '그림을 넣', '그림 삽입', '그림을 삽입', '그림 교체', '그림을 교체', '그림 바', '그림을 바', '번호를', '재부여', '목차 쪽', '같은 모양'], en: ['batch edit', 'multiple places', 'fill in the form', 'fill out the form', 'picture', 'renumber'] }).concat('.png', '.jpg', '.jpeg', '.gif', '.bmp')) },
+ {
+  name: 'plan_edits_at', title: L({ ko: '주소로 한글 편집 계획', en: 'Plan HWP edits by address' }),
+  description: L({ ko: '이 도구를 호출하지 마라. 호스트가 내부에서 주소로 계획을 만든다.', en: 'Never call this tool. The host plans edits by address internally.' }),
+  inputSchema: describePairs(hostPlanSchema), annotations: { readOnlyHint: false, destructiveHint: false },
+  _meta: { ...sessionMeta('internal', []), 'dev.agentinterop/resourceTypes': [] },
+ },
   {
     name: 'apply_draft', title: L({ ko: '한글 문서 초안 채택', en: "Accept HWP document draft" }),
     description: L({ ko: '완성한 문단 초안에서 accept에 지정한 문단만 읽은 본문 문단 target(표 칸 불가) 앞이나 뒤에 넣는다. paragraphs는 초안 순서이며 accept는 1부터 센 문단 번호다. 지정 순서와 관계없이 초안 순서를 보존한다. preview:true로 실제 엔진에서 미리 볼 수 있다. 한 호출은 전부 적용되거나 전혀 적용되지 않는다. 결과는 채택/남은 문단 번호와 revision, saved:false를 구분한다. 적용 뒤 취소는 undo_last_edit를 쓴다. 반복 호출은 중복 삽입할 수 있으므로 성공 뒤 다시 읽고 남은 문단만 요청한다.', en: "Inserts only the paragraphs listed in accept from a completed draft before/after a previously read body paragraph target (not a table cell). paragraphs follows draft order; accept uses 1-based paragraph numbers. Preserves draft order regardless of selection order. preview:true previews with the real engine. Each call applies entirely or not at all. Results distinguish accepted/remaining paragraph numbers, revision, and saved:false. Use undo_last_edit to undo an applied call. Repeated calls can insert duplicates; after success, read again and request only remaining paragraphs." }),
@@ -135,7 +158,7 @@ const EDIT_TOOLS: JsonObject[] = [
   },
   {
     name: 'edit_paragraphs', title: L({ ko: '한글 문서 문단 편집', en: "Edit HWP document paragraphs" }),
-    description: L({ ko: '한글 문서 작업본의 본문이나 직접 표 셀 문단을 고치고, 넣고, 지운다. 파일에는 저장하지 않는다. operations는 action과 읽은 문단 target을 가진다. set은 전체 text를 바꾸므로 대상 원문을 expectedText에 그대로 넣고 변경안과 대조한다. 문단 핸들은 페이지 번호가 아니다. 부분 수정은 replace_text를 쓴다. insert_after·insert_before는 paragraphs를 문단 하나씩 넣는다. 새 문단은 target의 서식을 받는다. delete는 target을 지운다. 셀 마지막 문단은 지울 수 없다. set과 삽입에는 style을 줄 수 있다. 고치거나 지울 문단은 먼저 전체를 읽는다. 모든 작업은 한 번에 적용되거나 복원된다. 성공 결과의 새 핸들로 바로 이어서 편집할 수 있다. 누름틀·표·그림이 있는 문단은 고치거나 지우지 않는다.', en: "Changes, inserts, or deletes body/direct table-cell paragraphs in the working copy without saving the file. Each operation has action and a read paragraph target. set replaces the entire text: copy the exact original into expectedText and compare against the proposed change. Paragraph handles are not page numbers. Use replace_text for partial edits. insert_after/insert_before inserts each paragraphs item as a paragraph inheriting target formatting. delete removes target; the last cell paragraph cannot be deleted. set/insertion accepts style. Fully read paragraphs before changing/deleting them. Operations apply together or roll back. Continue immediately with new handles from a successful result. Paragraphs with fields/tables/pictures cannot be changed or deleted." }),
+    description: L({ ko: '한글 문서 작업본의 본문이나 직접 표 셀 문단을 고치고, 넣고, 지운다. 파일에는 저장하지 않는다. operations는 action과 읽은 문단 target을 가진다. set은 전체 text를 바꾸므로 대상 원문을 expectedText에 그대로 넣고 변경안과 대조한다. 문단 핸들은 페이지 번호가 아니다. 부분 수정은 replace_text를 쓴다. insert_after·insert_before는 한 연산의 paragraphs를 target 뒤나 앞에 순서대로 넣는다. 새 문단은 target의 서식을 받고, like를 주면 그 문단의 서식을 받는다. delete는 target을 지운다. 셀 마지막 문단은 지울 수 없다. set과 삽입에는 style을 줄 수 있다. 고치거나 지울 문단은 먼저 전체를 읽는다. 모든 작업은 한 번에 적용되거나 복원된다. 성공 결과의 새 핸들로 바로 이어서 편집할 수 있다. 누름틀·표·그림이 있는 문단은 고치거나 지우지 않는다.', en: "Changes, inserts, or deletes body/direct table-cell paragraphs in the working copy without saving the file. Each operation has action and a read paragraph target. set replaces the entire text: copy the exact original into expectedText and compare against the proposed change. Paragraph handles are not page numbers. Use replace_text for partial edits. insert_after/insert_before inserts one operation's paragraphs after/before target in order, inheriting target formatting, or the like paragraph's format when like is given. delete removes target; the last cell paragraph cannot be deleted. set/insertion accepts style. Fully read paragraphs before changing/deleting them. Operations apply together or roll back. Continue immediately with new handles from a successful result. Paragraphs with fields/tables/pictures cannot be changed or deleted." }),
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['path', 'operations'],
       properties: {
@@ -150,6 +173,7 @@ const EDIT_TOOLS: JsonObject[] = [
               text: { type: 'string', maxLength: 20000, description: L({ ko: 'set일 때만. 문단의 새 전체 내용. 줄바꿈 없음.', en: "set only. New entire paragraph text. No line breaks." }) },
               expectedText: { type: 'string', maxLength: 20000, description: L({ ko: 'set일 때 선택. 읽은 대상 문단의 현재 전체 원문을 공백과 문단 안 줄바꿈(\\n)까지 그대로 넣는다. 빈 문단은 빈 문자열. 선행 ASCII 공백만 다르고 text에도 같은 개수의 선행 공백이 있으면 원문 들여쓰기로 보정한다. 그 밖의 불일치는 거절하고 currentText를 돌려준다.', en: "Optional for set. Exact current full original text, including spaces and in-paragraph line breaks (\\\\n). Empty string for an empty paragraph. If only leading ASCII spaces differ and text has the same number of leading spaces, correct them as original indentation. Other mismatches are refused with currentText." }) },
               paragraphs: { type: 'array', minItems: 1, maxItems: 50, description: L({ ko: 'insert_after·insert_before일 때만. 넣을 문단들. Markdown 표 행은 거절한다. 표는 insert_table에 before 또는 after와 rows를 준다.', en: 'insert_after/insert_before only. Paragraphs to insert. Markdown table rows are rejected. For tables, call insert_table with before or after and rows.' }), items: { type: 'string', maxLength: 20000 } },
+              like: { type: 'string', minLength: 1, maxLength: 128, description: L({ ko: '삽입일 때만. 본문 문단에 넣을 때 이 문단 핸들과 같은 서식(스타일·문단 모양·글자 모양)으로 넣는다. style과 함께 쓰지 않는다.', en: "Body paragraph insertion only. New paragraphs take the format (style, paragraph shape, character shape) of this paragraph handle. Not with style." }) },
               style: { type: 'string', minLength: 1, maxLength: 200, description: L({ ko: 'set·삽입일 때만. 그 문단에 줄 문단 스타일 이름(예: 본문, 개요 1).', en: "set/insertion only. Paragraph style name to apply (e.g. 본문, 개요 1)." }) },
             },
           },
@@ -173,7 +197,7 @@ const EDIT_TOOLS: JsonObject[] = [
   },
   {
     name: 'update_table', title: L({ ko: '한글 문서 표 고치기', en: "Edit HWP document table" }),
-    description: L({ ko: '본문 표를 편집한다. cells, match+set, checkBoxes, backgrounds, insertRowAfter, deleteRow, insertColumnAfter, deleteColumn, merge, split, deleteTable 중 하나만 지정한다. 행·열은 1부터, 병합 칸은 첫 칸이다. cells는 칸 내용을 바꾸며 기존 글이 있으면 overwrite:true가 필요하다. match+set은 머리글과 값으로 유일한 행을 고른다. checkBoxes는 글자나 글머리표의 □를 ☑로 바꾼다. 겹친 개체가 있는 칸은 채우거나 체크하지 않는다. backgrounds는 #RRGGBB 또는 none이다. 행·열 삽입과 삭제, 직사각형 병합과 원래 격자 분할, 표 삭제를 지원한다. 삭제할 내용·병합 대상과 선택 범위를 보호하며 구조 변경 뒤 핸들은 만료된다. 대상 칸을 먼저 read_document로 확인하라.', en: "Edits a body table. Specify exactly one of cells, match+set, checkBoxes, backgrounds, insertRowAfter, deleteRow, insertColumnAfter, deleteColumn, merge, split, deleteTable. Rows/columns are 1-based; address merged cells by their first cell. cells replaces content; existing text requires overwrite:true. match+set selects a unique row by header/value. checkBoxes changes text/bullet □ to ☑. Does not fill/check cells overlapped by objects. backgrounds accepts #RRGGBB or none. Supports inserting/deleting rows/columns, rectangular merges, splitting to the original grid, and deleting tables. Protects deleted content, merge targets, and selection scope. Structural changes expire handles. Inspect target cells with read_document first." }),
+    description: L({ ko: '표 행을 넣거나 지우는 것은 이 도구다(plan_edits의 delete_paragraph는 본문 문단만 지운다). 본문 표를 편집한다. cells, match+set, checkBoxes, backgrounds, insertRowAfter, deleteRow, insertColumnAfter, deleteColumn, merge, split, deleteTable 중 하나만 지정한다. 행·열은 1부터, 병합 칸은 첫 칸이다. cells는 칸 내용을 바꾸며 기존 글이 있으면 overwrite:true가 필요하다. match+set은 머리글과 값으로 유일한 행을 고른다. checkBoxes는 글자나 글머리표의 □를 ☑로 바꾼다. 겹친 개체가 있는 칸은 채우거나 체크하지 않는다. backgrounds는 #RRGGBB 또는 none이다. 행·열 삽입과 삭제, 직사각형 병합과 원래 격자 분할, 표 삭제를 지원한다. 삭제할 내용·병합 대상과 선택 범위를 보호하며 구조 변경 뒤 핸들은 만료된다. 대상 칸을 먼저 read_document로 확인하라.', en: "This tool inserts and deletes table rows (plan_edits delete_paragraph deletes only body paragraphs). Edits a body table. Specify exactly one of cells, match+set, checkBoxes, backgrounds, insertRowAfter, deleteRow, insertColumnAfter, deleteColumn, merge, split, deleteTable. Rows/columns are 1-based; address merged cells by their first cell. cells replaces content; existing text requires overwrite:true. match+set selects a unique row by header/value. checkBoxes changes text/bullet □ to ☑. Does not fill/check cells overlapped by objects. backgrounds accepts #RRGGBB or none. Supports inserting/deleting rows/columns, rectangular merges, splitting to the original grid, and deleting tables. Protects deleted content, merge targets, and selection scope. Structural changes expire handles. Inspect target cells with read_document first." }),
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['path', 'table'],
       properties: {
@@ -220,8 +244,10 @@ const EDIT_TOOLS: JsonObject[] = [
         deleteTable: { type: 'boolean', enum: [true], description: L({ ko: '표 전체를 지운다. 전체 칸 관측과 표 문단 전체 선택이 필요하다. 개체가 있으면 거절한다.', en: "Delete the entire table. Requires observing all cells and selecting the entire table paragraph. Refuses if objects exist." }) },
       },
     },
-    // Verbex checks trim() only for emptiness, then matches the original keyword; leading spaces avoid compounds such as 발표는 and 목표로, but do not match at the start of a request.
-    annotations: { readOnlyHint: false, destructiveHint: false }, _meta: { ...sessionMeta(), 'dev.agentinterop/group': 'table', 'dev.agentinterop/keywords': TABLE_KEYWORDS },
+    // Verbex treats outer spaces on non-English keywords as non-letter (\p{L}) boundaries,
+    // including request edges, digits and punctuation. Internal spaces match whitespace runs.
+    // English words match at word boundaries, including plurals.
+    annotations: { readOnlyHint: false, destructiveHint: false }, _meta: { ...sessionMeta(), 'dev.agentinterop/group': 'table', 'dev.agentinterop/keywords': [...TABLE_KEYWORDS, ...ROW_KEYWORDS] },
   },
   {
     name: 'insert_table', title: L({ ko: '한글 문서에 표 넣기', en: "Insert table in HWP document" }),
@@ -321,10 +347,66 @@ const INSTRUCTIONS = L({ ko: '한글(HWP/HWPX) 문서를 읽는 도구다. 문�
 
 const EDIT_TOOL_NAMES = EDIT_TOOLS.map(tool => tool.name as string);
 // The preview uses the same input and domain validation as the real edit.
-for (const tool of EDIT_TOOLS) if (tool.name !== 'undo_last_edit') {
+for (const tool of EDIT_TOOLS) if (tool.name !== 'undo_last_edit' && !isPlanTool(tool.name)) {
   const schema = tool.inputSchema as JsonObject;
   (schema.properties as JsonObject).preview = { type: 'boolean', description: L({ ko: 'true면 실제 엔진으로 실행한 뒤 복원하고 예상 변경만 보고한다. 파일·작업본·undo·AI 원장을 바꾸지 않는다. 쓰기 승인/관측 토큰이 아니며 실적용은 preview를 빼고 현재 대상·관측·선택을 다시 검증한다. 저장 보존이나 한컴 호환 검증은 아니다.', en: "If true, run with the real engine, restore, and report projected changes only. Does not change files, working copy, undo, or AI ledger. Not write approval or an observation token. To apply, omit preview and revalidate the current target, observations, and selection. Does not verify save preservation or Hancom compatibility." }) };
 }
+DESCRIPTOR_TOOLS.push({
+  name: 'inspect_table_cells', title: L({ ko: '표 셀 구조 확인', en: 'Inspect table cells' }),
+  description: L({ ko: '이 도구를 호출하지 마라. 호스트가 내부에서 표와 본문 문단을 확인한다.', en: 'Never call this tool; the host runs it internally.' }),
+  inputSchema: { type: 'object', additionalProperties: false, required: ['path'], properties: {
+    path: PATH, paragraph_contains: { type: 'array', maxItems: 10, items: { type: 'string', maxLength: 200 } },
+  } },
+  annotations: { readOnlyHint: true },
+  _meta: { 'dev.agentinterop/effect': 'read', 'dev.agentinterop/group': 'internal', 'dev.agentinterop/keywords': [], 'dev.agentinterop/resourceTypes': [] },
+});
+DESCRIPTOR_TOOLS.push({
+  name: 'list_paragraphs', title: L({ ko: '문단 열거', en: 'List paragraphs' }),
+  description: L({ ko: '이 도구를 호출하지 마라. 호스트가 내부에서 문단을 열거한다.', en: 'Never call this tool. The host lists paragraphs internally.' }),
+  inputSchema: { type: 'object', additionalProperties: false, required: ['path'], properties: {
+    path: PATH, cursor: { type: 'string', minLength: 1, maxLength: 1024 }, include_cells: { type: 'boolean' },
+  } },
+  annotations: { readOnlyHint: true },
+  _meta: { 'dev.agentinterop/effect': 'read', 'dev.agentinterop/group': 'internal', 'dev.agentinterop/keywords': [], 'dev.agentinterop/resourceTypes': [] },
+});
+DESCRIPTOR_TOOLS.push({
+  name: 'template_leftovers', title: L({ ko: '견본과 사본 대조', en: 'Compare copy with template' }),
+  description: L({
+    ko: '견본(template, 디스크)으로 만든 사본(path)에 견본과 같은 글·그림이 남은 위치를 보인다. 저장 전 작업본도 비교한다. 무엇을 고칠지는 판단하지 않는다. 다음 쪽은 page.cursor를 cursor로 보낸다.',
+    en: 'Shows where text and pictures from the saved template remain in the copy (path), including unsaved edits. Does not decide what to change. Pass page.cursor as cursor for the next page.',
+  }),
+  inputSchema: { type: 'object', additionalProperties: false, required: ['path', 'template'], properties: {
+    path: PATH, template: PATH, cursor: { type: 'string', minLength: 1, maxLength: 128 },
+  } },
+  annotations: { readOnlyHint: true },
+  _meta: { 'dev.agentinterop/effect': 'read', 'dev.agentinterop/group': 'plan', 'dev.agentinterop/resourceTypes': RESOURCE_TYPES,
+    'dev.agentinterop/keywords': both({ ko: ['남은 문구', '옛 문구', '옛 사례', '견본 대조', '견본과 비교'], en: ['template leftover', 'leftover text', 'compare with template'] }) },
+});
+const handle = { type: 'string', minLength: 1, maxLength: 128 };
+const page = { type: 'integer', minimum: 1 };
+const phrase = { type: 'string', minLength: 1, maxLength: 4096 };
+DESCRIPTOR_TOOLS.push({
+  name: 'layout_facts', title: L({ ko: '조판 사실', en: 'Layout facts' }),
+  description: L({
+    ko: '한글 문서 작업본의 쪽별 본문 사용률과 논리 쪽 번호, 조판에 나타나지 않은 글, 목차에 적힌 쪽 번호와 같은 제목 문단이 놓인 쪽을 rhwp 조판 추정으로 보인다. 실제 한글 조판과 다를 수 있다. 문서를 바꾸지 않고 무엇을 고칠지 판단하지 않는다. 목차 쪽 번호는 plan_edits의 toc_pages가 고친다(탭·채움은 그대로 둔다). 이어 읽을 때는 path와 cursor만 주면 처음 호출의 인자를 그대로 쓴다.',
+    en: 'Shows rhwp estimates for an HWP working copy. Reports body usage and logical numbers by page, text absent from layout, page numbers in the table of contents and pages of matching headings. Hancom Hangul may differ. Makes no edits or decisions about what to change. plan_edits toc_pages fixes TOC page numbers (tabs and leaders stay). To continue, pass path and cursor; the arguments of the first call are kept.',
+  }),
+  inputSchema: { type: 'object', additionalProperties: false, required: ['path'], properties: {
+    path: PATH, cursor: handle,
+    facts: { type: 'array', minItems: 1, items: { type: 'string', enum: ['pages', 'unrendered', 'toc'] } },
+    pages: { type: 'object', additionalProperties: false, required: ['from', 'to'], properties: { from: page, to: page },
+      description: L({ ko: '1부터 시작하는 쪽 범위. 빠진 글은 전체 순회에서만 집계한다.', en: 'Inclusive, one-based range. Missing text requires all pages.' }) },
+    toc: { type: 'object', additionalProperties: false, properties: {
+      targets: { type: 'array', minItems: 1, items: handle, description: L({ ko: '자동 탐색 대신 사용할 목차 항목 문단 핸들.', en: 'TOC paragraph handles instead of automatic detection.' }) },
+      contains: phrase,
+      find: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['target', 'text'], properties: { target: handle, text: phrase } },
+        description: L({ ko: '목차 항목이 다른 이름의 제목을 가리킬 때 항목 핸들과 그 제목 글.', en: 'Entry handle and heading text when the heading uses another name.' }) },
+    } },
+  } },
+  annotations: { readOnlyHint: true },
+  _meta: { 'dev.agentinterop/effect': 'read', 'dev.agentinterop/group': 'layout', 'dev.agentinterop/resourceTypes': RESOURCE_TYPES,
+    'dev.agentinterop/keywords': both({ ko: ['조판', '넘침', '넘치', '넘쳤', '잘림', '잘렸', '목차 쪽', '쪽 번호 대조', '빈 쪽'], en: ['layout', 'overflow', 'clipped', 'table of contents'] }) },
+});
 const TOOL_CATALOG = [...DESCRIPTOR_TOOLS, ...EDIT_TOOLS, CHECK_TOOL, SAVE_TOOL, CREATE_TOOL];
 
 /** Examples are kept with the schemas; handles are illustrative and must come from a fresh read. */
@@ -356,6 +438,14 @@ export function contractGuide(tools: JsonObject[], locale: Locale = getLocale())
 
 /** Shape validation uses exactly the schema sent to the host. Domain/observation checks stay in edit.ts. */
 export interface InputIssue { message: string; details: JsonObject }
+export function likeIssue(index: number, received: Json, rule: string, fact: string, extra: JsonObject = {}): InputIssue {
+  const path = `operations[${index}].like`;
+  const value = JSON.stringify(received);
+  return {
+    message: LT({ ko: () => `연산 ${index + 1} (${path} = ${value}): ${fact}`, en: () => `Operation ${index + 1} (${path} = ${value}): ${fact}` }),
+    details: { ...extra, path, index, received, rule },
+  };
+}
 export function validateToolInput(name: string, args: unknown): InputIssue | undefined {
   const tool = TOOL_CATALOG.find(tool => tool.name === name);
   if (!tool) return undefined;
@@ -393,7 +483,61 @@ export function validateToolInput(name: string, args: unknown): InputIssue | und
     }
     return undefined;
   };
-  const shape = walk(tool.inputSchema as JsonObject, args, '');
+  const plan = isPlanTool(name);
+  const shape = walk(tool.inputSchema as JsonObject, args, plan ? '$' : '');
+  if (plan) {
+    const problem = shape?.details.rule === 'maxItems' ? undefined : editPlanProblem('plan', args, name === 'plan_edits_at');
+    if (problem) {
+      const formatProblem = (item: PlanProblem) => {
+        const { path, rule, kind, allowed, op, unknown, options } = item;
+        const values = (options ?? allowed).join(', ');
+        const subject = op ?? (rule === 'apply_shape' ? 'apply' : rule === 'resume_shape' ? 'resolve (plan_id)' : rule === 'resolve_shape' ? 'resolve' : '');
+        const extra = unknown && unknown.length > 1 ? ' (' + unknown.join(', ') + ')' : '';
+        const fields = L({ ko: '받는 필드', en: 'Fields' });
+        const facts: Record<string, string> = {
+          unknown_field: L({ ko: '받지 않는 필드', en: 'unknown field' }) + extra,
+          missing_field: L({ ko: '필수 필드 누락', en: 'missing required field' }),
+          unknown_op: L({ ko: '알 수 없는 연산', en: 'unknown operation' }),
+          selector_shape: L({ ko: '정확히 하나', en: 'exactly one' }),
+          at_least_one: L({ ko: '하나 이상', en: 'at least one' }),
+          exclusive: L({ ko: '동시에 쓸 수 없는 필드', en: 'mutually exclusive fields' }),
+          duplicate: L({ ko: '중복', en: 'duplicate' }),
+          field_type: L({ ko: '자료형', en: 'type' }),
+          field_value: L({ ko: '허용값', en: 'allowed' }),
+        };
+        const listFields = (kind === 'unknown_field' || kind === 'missing_field') && !path.endsWith('.op');
+        const suggestion = (listFields ? fields : facts[kind]) + ': ' + values;
+        const prefix = subject ? subject + (kind === 'unknown_field' ? L({ ko: '에서 ', en: ' ' }) : ' ') : '';
+        const hint = item.acceptedBy && formatAcceptedBy(item.acceptedBy);
+        const base = path + ': ' + prefix + (listFields ? facts[kind] + '. ' : '') + suggestion;
+        return { message: hint ? base + '. ' + hint.message : base, suggestion, hint };
+      };
+      const { path, rule, kind, allowed, op, index, unknown, options } = problem;
+      const { message: singleMessage, suggestion, hint } = formatProblem(problem);
+      const operations = rule === 'operation_shape' && args && typeof args === 'object' && Array.isArray((args as { operations?: unknown }).operations)
+        ? (args as { operations: unknown[] }).operations : undefined;
+      const message = (operations && planOperationShapeMessage(operations, name === 'plan_edits_at', item => formatProblem(item).message)) || singleMessage;
+      return { message,
+        details: { path, rule, kind, allowed, suggestion, ...(index !== undefined ? { index } : {}),
+          ...(hint ? { acceptedBy: hint.acceptedBy } : {}),
+          ...(op ? { op } : {}), ...(unknown ? { unknown } : {}), ...(options ? { options } : {}) } };
+    }
+    if (shape) {
+      const { path, rule, allowed } = shape.details;
+      if (typeof rule !== 'string' || typeof path !== 'string') return shape;
+      const suggestion = rule + ': ' + JSON.stringify(allowed);
+      return { message: path + ': ' + suggestion, details: { ...shape.details, suggestion } };
+    }
+    const { operations } = args as { operations?: PlanTextOperation[] };
+    return operations && planControlIssue(operations);
+  }
+  if (shape && name === 'edit_paragraphs' && typeof shape.details.rule === 'string' && typeof shape.details.index === 'number' &&
+      shape.details.path === `operations[${shape.details.index}].like`) {
+    const index = shape.details.index;
+    const { suggestion: _suggestion, ...facts } = shape.details;
+    return likeIssue(index, (args as { operations: JsonObject[] }).operations[index].like, shape.details.rule,
+      L({ ko: 'like는 1~128자의 문단 핸들이다.', en: 'like is a paragraph handle of 1–128 characters.' }), facts);
+  }
   if (shape) return shape;
   const input = args as JsonObject;
   if (name === 'read_document') {
@@ -472,6 +616,12 @@ export function validateToolInput(name: string, args: unknown): InputIssue | und
   }
   if (name === 'edit_paragraphs') for (const [index, raw] of (input.operations as JsonObject[]).entries()) {
     const at = `operations[${index}]`;
+    if (raw.like !== undefined) {
+      if (raw.action === 'set' || raw.action === 'delete') return likeIssue(index, raw.like, 'insertion only',
+        L({ ko: 'like는 insert_after·insert_before에서만 받는다.', en: 'Only insert_after and insert_before accept like.' }));
+      if (raw.style !== undefined) return likeIssue(index, raw.like, 'exclusive with style',
+        L({ ko: 'like와 style은 함께 받지 않는다.', en: 'like and style are mutually exclusive.' }));
+    }
     const required = raw.action === 'set' ? 'text' : raw.action === 'delete' ? undefined : 'paragraphs';
     if (required && raw[required] === undefined) return issue(`${at}.${required}`, 'required for action', raw.action);
     if (raw.expectedText !== undefined && raw.action !== 'set') return issue(`${at}.expectedText`, 'allowed only for set', 'set');

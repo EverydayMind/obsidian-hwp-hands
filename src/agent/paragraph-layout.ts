@@ -2,6 +2,16 @@ import type { BodyAddress, PageLayout } from '../api';
 import { addressKey } from './edit';
 import { PositionedLines } from './positioned-lines';
 
+export function coverRun(chars: string[], covered: Set<number>, run: { offset?: number; text: string }) {
+  if (!Number.isSafeInteger(run.offset) || run.offset! < 0) return false;
+  let certain = true;
+  for (const [index, char] of Array.from(run.text).entries()) {
+    const pos = run.offset! + index;
+    if (chars[pos] === char && !covered.has(pos)) covered.add(pos); else certain = false;
+  }
+  return certain;
+}
+
 /** Approximate visible lines from positioned runs, while checking that run offsets actually cover the text. */
 export function paragraphLayout(address: BodyAddress, text: string, pages: PageLayout[]) {
   const chars = Array.from(text), covered = new Set<number>(), lines: Array<{ page: number; column: number; y: number }> = [];
@@ -16,11 +26,7 @@ export function paragraphLayout(address: BodyAddress, text: string, pages: PageL
       const line = { page: layout.page, column, y: run.y };
       lines.push(line); indexed.add(line);
     }
-    if (!Number.isSafeInteger(run.offset) || run.offset! < 0) { uncertain = true; continue; }
-    for (const [index, char] of Array.from(run.text).entries()) {
-      const pos = run.offset! + index;
-      if (chars[pos] === char && !covered.has(pos)) covered.add(pos); else uncertain = true;
-    }
+    if (!coverRun(chars, covered, run)) uncertain = true;
   }
   const complete = chars.every((char, index) => /[\r\n]/.test(char) || covered.has(index));
   return { estimatedLineCount: lines.length, coveredCharacters: covered.size, totalCharacters: chars.length,

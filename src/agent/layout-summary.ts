@@ -1,5 +1,5 @@
 import { L } from '../i18n/locale';
-import { HwpHandsError, type BodyAddress, type LayoutTextRun, type PageLayout } from '../api';
+import { type LayoutControl, HwpHandsError, type BodyAddress, type LayoutTextRun, type PageLayout } from '../api';
 import { addressKey } from './edit';
 import { paragraphLayout } from './paragraph-layout';
 import { PositionedLines } from './positioned-lines';
@@ -71,12 +71,13 @@ export function paragraphLayoutSummary(address: BodyAddress, text: string, pages
 }
 
 /** Geometry yields candidate table anchors; nested identity is not guaranteed by this API. */
-export function spanningTableCandidates(pages: PageLayout[]) {
+export function spanningTableCandidates(pages: { page: number; controls: LayoutControl[] }[], nested = false) {
   const groups = new Map<string, { section: number; paragraph: number; controlIndex: number; pages: Set<number> }>();
   for (const page of pages) for (const control of page.controls) {
     if (control.type !== 'table' || ![control.section, control.paragraph, control.controlIndex].every(value => Number.isSafeInteger(value) && value >= 0)) continue;
-    const key = `${control.section}:${control.paragraph}:${control.controlIndex}`;
-    const item = groups.get(key) ?? { section: control.section, paragraph: control.paragraph, controlIndex: control.controlIndex, pages: new Set<number>() };
+    const path = nested && control.cellPath?.length ? { parentParaIdx: control.parentParaIdx, cellPath: control.cellPath } : {};
+    const key = JSON.stringify([control.section, control.paragraph, control.controlIndex, path]);
+    const item = groups.get(key) ?? { ...path, section: control.section, paragraph: control.paragraph, controlIndex: control.controlIndex, pages: new Set<number>() };
     item.pages.add(page.page + 1); groups.set(key, item);
   }
   return [...groups.values()].filter(item => item.pages.size > 1).map(item => ({ ...item, pages: [...item.pages].sort((a, b) => a - b) }));

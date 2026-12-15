@@ -204,14 +204,24 @@ export class VaultStorage implements Storage {
     if (details.size + lineBytes.byteLength > maxBytes) throw new HwpHandsError('INVALID_ARGUMENT', L({ ko: '복구 저널 크기가 설정 제한을 초과합니다. 저장하거나 더 작은 단위로 편집하세요.', en: "Recovery journal exceeds the configured size limit. Save or edit in smaller batches." }));
     const handle = await open(absolutePath, 'a');
     try {
-      await handle.writeFile(lineBytes);
-      await handle.sync();
+      try {
+        await handle.writeFile(lineBytes);
+        await handle.sync();
+      } catch (error) {
+        try { await handle.truncate(details.size); await handle.sync(); }
+        catch (rollbackError) {
+          const failure = new HwpHandsError('VERIFY_FAILED', L({ ko: '복구 저널 append 실패 뒤 미완성 꼬리를 정리하지 못했습니다. 기존 기록을 보존하세요.', en: "Could not clean up the incomplete tail after recovery journal append failure. Preserve existing records." }), { appendError: String(error), rollbackError: String(rollbackError) });
+          Object.defineProperty(failure, 'restored', { value: false });
+          throw failure;
+        }
+        throw error;
+      }
     } catch (error) {
-      try { await handle.truncate(details.size); await handle.sync(); }
-      catch (rollbackError) { throw new HwpHandsError('VERIFY_FAILED', L({ ko: '복구 저널 append 실패 뒤 미완성 꼬리를 정리하지 못했습니다. 기존 기록을 보존하세요.', en: "Could not clean up the incomplete tail after recovery journal append failure. Preserve existing records." }), { appendError: String(error), rollbackError: String(rollbackError) }); }
+      // A close() failure must not replace the append or tail-cleanup error.
+      await handle.close().catch(() => undefined);
       throw error;
     }
-    finally { await handle.close(); }
+    await handle.close();
   }
   async removeRecovery(path: string): Promise<void> {
     const filename = this.recoveryPath(path);

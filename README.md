@@ -56,6 +56,8 @@ You can skip this section if you don't use an AI agent in Obsidian.
 
 HWP Hands exposes an agentinterop v1 capability provider on its plugin instance. A compatible agent host can read the tool definitions and call them after you approve them in the host. Reading tools such as `read_document` and `find_text` are offered by default. Editing tools such as `edit_paragraphs`, `update_table` and `fill_fields`, and the `save_document` tool, are offered only after you turn on the two AI agent switches in the settings above. Edits are applied to the open document session; the file is written only by the save tool, through the host's approval step.
 
+A host that supports edit plans (Verbex 0.7.0 or later) can also send several edits as one plan with `plan_edits`: HWP Hands first reports what each edit would change, the host asks you to approve the whole plan, and HWP Hands then applies all of it or none. `layout_facts` reports page use, printed page numbers and table-of-contents entries.
+
 agentinterop v1 is the author's own convention, not an official or widely recognized standard. It lets an Obsidian plugin that runs an AI agent discover tools offered by other plugins through an MCP-like API, without those plugins knowing about any particular agent host.
 
 What this gives you:

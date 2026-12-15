@@ -1,7 +1,8 @@
+import { paragraphIndex, type ParagraphIndex } from './paragraphList';
 import { L, LT } from '../i18n/locale';
 import { createToolCatalog, contractGuide, validateToolInput } from './tool-catalog';
 import { getLocale, L as select, LT as selectLazy, type Locale } from '../i18n/locale';
-import type { BodyAddress, DocumentLease, Field, HwpHandsApiV1, Json, Paragraph, State, StoryParagraph, Table } from '../api';
+import type { BodyAddress, DocumentLease, DocumentObject, Field, HwpHandsApiV1, Json, Paragraph, PictureProperties, State, StoryParagraph, Table } from '../api';
 import { HwpHandsError } from '../api';
 import { AgentCommits, COMMIT_TOOL_NAMES, type CommitBridge, type CommitContext, type CommitTarget } from './commit';
 import { AgentEdits, PREVIEW_CHARS, addressKey, checkboxBulletKey, clip, fieldKey, fieldPlaceKey, type EditBridge, type EditContext, type ResolvedTarget, type Shown } from './edit';
@@ -18,6 +19,9 @@ import { noteHandle, noteParagraphKey } from './notes';
 import { runKey, runText, styleKey, styleText } from './styles';
 import { sectionKey, sectionView } from './sections';
 import { collectRevisionTables, TableCellIndex, TableRowIndex, tableTextFragments, tableTextPage } from './table-read';
+import { LayoutFacts } from './layoutFacts';
+import { TemplateLeftovers } from './templateLeftovers';
+import { inspectTableCells } from './inspect-table-cells';
 import type { AgentPrivacy } from './privacy';
 import type { AssetsDescriptor, ReadAssetResult } from '../../contracts/agentinterop/host-capabilities-v1/protocol';
 import { describeAgentAssets, hostPrivacyMember, readAgentAsset } from './agent-skills';
@@ -44,6 +48,7 @@ export interface AgentProviderOptions {
   privacy?: AgentPrivacy;
   /** Paths of documents that currently have a visible editor view. */
   viewPaths?: () => string[];
+  layoutBudgetMs?: number;
   leaseIdleMs?: number;
   now?: () => number;
   /** Internal worker computation; no document state or write authority is passed. */
@@ -84,7 +89,7 @@ const MAX_MATCHES = 20;
 const MAX_HELD_DOCUMENTS = 5, MAX_HELD_TOTAL = 10;
 const SNIPPET_RADIUS = 40;
 const MAX_SELECTION_HANDLES = 50;
-interface Epoch { path: string; sessionId: string; revision: number; id: string; all?: Array<Paragraph | StoryParagraph>; withStories?: boolean; tables?: Table[]; tableIndex?: TableCellIndex; marks?: Marks }
+interface Epoch { paragraphIndex?: ParagraphIndex; path: string; sessionId: string; revision: number; id: string; all?: Array<Paragraph | StoryParagraph>; withStories?: boolean; tables?: Table[]; tableIndex?: TableCellIndex; marks?: Marks }
 /** Struck-through or non-black text. In review drafts these usually mean "delete" and "add", and plain text drops them. */
 interface MarkSpan { start: number; end: number; text: string; strike: boolean; color?: string }
 interface Marks { spans: Map<string, MarkSpan[]>; boxes: Map<string, string>; coverage: 'complete' | 'partial' | 'unavailable' }
@@ -397,15 +402,17 @@ function createUnwrappedProvider(api: HwpHandsApiV1, options: AgentProviderOptio
     },
     tables: epoch => tablesOf(epoch),
     // Text, field value and format edits keep every address: the epoch survives, cached texts do not.
-    advance: (epoch, revision) => { const own = epoch as Epoch; own.revision = revision; own.all = undefined; own.withStories = undefined; own.tables = undefined; own.marks = undefined; },
+    advance: (epoch, revision) => { const own = epoch as Epoch; own.revision = revision; own.paragraphIndex = undefined; own.all = undefined; own.withStories = undefined; own.tables = undefined; own.marks = undefined; },
     expire: path => { epochs.delete(path); },
     ...(options.marks ? { marks: options.marks } : {}),
   }) : undefined;
   const commits = edits && options.commit ? new AgentCommits({ bridge: options.commit, open: (path, caller) => open(path, caller), ref: state => editor.ref(state),
     created: async (path, caller) => { await open(path, caller); await options.reveal?.(path, {}); } }) : undefined;
+  const layoutFacts = new LayoutFacts(api, locale, options.layoutBudgetMs);
+  const leftovers = new TemplateLeftovers(api, locale);
   const unsubscribePrivacy = options.privacy?.onChange(() => {
     // Previously captured scopes, observations, cursors and approvals never regain authority after reveal.
-    epochs.clear(); cursors.clear(); editor.invalidate(); edits?.dispose(); commits?.dispose();
+    epochs.clear(); cursors.clear(); leftovers.clear(); layoutFacts.clear(); editor.invalidate(); edits?.dispose(); commits?.dispose();
   });
   // A person's edit that keeps every paragraph address (typing, deleting text, formatting) does not end the epoch:
   // handles stay, what was read of untouched paragraphs still counts, and an edited paragraph no longer matches what was seen.
@@ -417,7 +424,7 @@ function createUnwrappedProvider(api: HwpHandsApiV1, options: AgentProviderOptio
     options.marks?.carried(event.path, event.sessionId, event.revisionBefore, event.revisionAfter);
     editor.carried(event.sessionId, event.revisionBefore, event.revisionAfter, kept);
     if (!epoch || epoch.sessionId !== event.sessionId || epoch.revision !== event.revisionBefore) return;
-    epoch.revision = event.revisionAfter; epoch.all = undefined; epoch.withStories = undefined; epoch.tables = undefined; epoch.tableIndex = undefined; epoch.marks = undefined;
+    epoch.revision = event.revisionAfter; epoch.paragraphIndex = undefined; epoch.all = undefined; epoch.withStories = undefined; epoch.tables = undefined; epoch.tableIndex = undefined; epoch.marks = undefined;
     edits?.observations.advance(epoch, event.revisionBefore, event.revisionAfter);
   });
   const observed = (ctx: InvocationContext | undefined, epoch: Epoch, shown: Shown[]): JsonObject =>
@@ -723,6 +730,32 @@ function createUnwrappedProvider(api: HwpHandsApiV1, options: AgentProviderOptio
       named.set(field.name, (named.get(field.name) ?? 0) + 1);
       if (field.address) fieldsAt.set(addressKey(field.address), [...(fieldsAt.get(addressKey(field.address)) ?? []), { field, place }]);
     });
+    const objects = await api.query.objects(snapshot.path);
+    same(snapshot, await api.documents.state(snapshot.path));
+    const picturesAt = new Map<string, DocumentObject[]>();
+    for (const object of objects) {
+      if (object.kind !== 'picture' || object.address.kind !== 'body' || object.address.cellPath?.length) continue;
+      const key = `${object.address.section}|${object.address.paragraph}`;
+      const list = picturesAt.get(key);
+      if (list) list.push(object);
+      else picturesAt.set(key, [object]);
+    }
+    for (const list of picturesAt.values()) list.sort((a, b) => a.controlIndex - b.controlIndex);
+    const pictureDescription = (object: DocumentObject): string => {
+      const description = (object.properties as PictureProperties | undefined)?.description;
+      return typeof description === 'string' && description.trim()
+        ? JSON.stringify(clip(description))
+        : L({ ko: '(설명 없음)', en: '(no description)' });
+    };
+    const listPictures = (address: BodyAddress, block: string[]): void => {
+      const pictures = picturesAt.get(`${address.section}|${address.paragraph}`);
+      if (!pictures?.length) return;
+      const descriptions = pictures.map(pictureDescription).join(', ');
+      block.push(LT({
+        ko: () => `  그림 ${pictures.length}개: 설명 ${descriptions}`,
+        en: () => `  ${pictures.length} ${pictures.length === 1 ? 'picture' : 'pictures'}: description ${descriptions}`,
+      }));
+    };
     let contentComplete = true;
     const listFields = (address: BodyAddress, indent: string, block: string[], blockShown: Shown[]): void => {
       for (const { field, place } of fieldsAt.get(addressKey(address)) ?? []) {
@@ -742,6 +775,7 @@ function createUnwrappedProvider(api: HwpHandsApiV1, options: AgentProviderOptio
       const show = (text: string, address: BodyAddress): string => markedText(text, address, marks, blockMarked);
       block.push(`[${handle}] ${show(paragraph.text, paragraph.address)}`);
       listFields(paragraph.address, '  ', block, blockShown);
+      listPictures(paragraph.address, block);
       for (const table of hosted.get(tableKey(paragraph as unknown as Table)) ?? []) {
         const name = `${epoch.id}:t${tables.indexOf(table) + 1}`;
         let overlay: { coveredCellIndices: number[]; complete: boolean };
@@ -860,7 +894,7 @@ function createUnwrappedProvider(api: HwpHandsApiV1, options: AgentProviderOptio
       const instructions = edits ? (commits ? EDIT_INSTRUCTIONS.replace(L({ ko: ' 저장은 사람이 한다.', en: " A person saves files." }), '') + SAVE_INSTRUCTIONS : EDIT_INSTRUCTIONS) : INSTRUCTIONS;
       return structuredClone({ provider: { id: 'hwp-hands', name: 'HWP Hands', version: options.version,
         description: edits ? (commits ? L({ ko: '한글(HWP/HWPX) 문서를 읽고 작업본을 편집하고 저장한다.', en: "Read HWP/HWPX documents and edit and save working copies." }) : L({ ko: '한글(HWP/HWPX) 문서를 읽고 작업본을 편집한다.', en: "Read HWP/HWPX documents and edit working copies." })) : L({ ko: '한글(HWP/HWPX) 문서를 읽는다.', en: "Read HWP/HWPX documents." }) },
-        instructions: instructions.replace(tools.some(tool => tool.name === 'create_document') ? '' : L({ ko: ' 새 파일은 create_document로 만든 뒤 읽고 편집한다.', en: " Create new files with create_document, then read and edit." }), '') + contractGuide(tools, locale),
+        instructions: instructions.replace(tools.some(tool => tool.name === 'create_document') ? '' : L({ ko: ' 새 파일은 create_document로 만든 뒤 읽고 편집한다.', en: " Create new files with create_document, then read and edit." }), '') + contractGuide(tools.filter(tool => (tool._meta as JsonObject)?.['dev.agentinterop/group'] !== 'internal'), locale),
         tools: tools.map(tool => TOOL_EXAMPLES[tool.name as string]
           ? { ...tool, description: LT({ ko: () => `${typeof tool.description === 'string' ? tool.description : JSON.stringify(tool.description)}\n입력 예(핸들은 실제 조회값 사용): ${JSON.stringify(TOOL_EXAMPLES[tool.name as string])}`, en: () => `${typeof tool.description === 'string' ? tool.description : JSON.stringify(tool.description)}\nInput example (use handles from actual reads): ${JSON.stringify(TOOL_EXAMPLES[tool.name as string])}` }) } : tool) });
     },
@@ -882,6 +916,46 @@ function createUnwrappedProvider(api: HwpHandsApiV1, options: AgentProviderOptio
           if (issue) throw new ToolError('INVALID_ARGUMENT', issue.message, true, undefined, issue.details);
         }
         if (name === 'get_editor_context') return await context(ctx);
+        if (name === 'layout_facts') {
+          const { state, epoch } = await open(args.path, ctx?.caller);
+          const snapshot = { ...epoch };
+          return await layoutFacts.read(args, {
+            state, id: snapshot.id, meta: resource(snapshot), tables: () => tablesOf(epoch),
+            handles: (all, tables) => {
+              const roots = rootIndexOf(all);
+              return p => handleOf(snapshot, p, roots, tables);
+            },
+          }, ctx?.signal);
+        }
+        if (name === 'template_leftovers') return await leftovers.read(args, async path => {
+          const { state, epoch } = await open(path, ctx?.caller);
+          return { state, meta: resource(epoch) };
+        }, ctx?.signal);
+        if (name === 'list_paragraphs') {
+          const { state, epoch } = await open(args?.path, ctx?.caller);
+          const include = args?.include_cells !== false, binding = JSON.stringify([editor.ref(state).incarnation, state.revision, include, ctx?.caller?.pluginId, ctx?.caller?.conversationId]);
+          const position = resumed(args?.cursor, name, epoch, binding);
+          const started = performance.now();
+          const index = epoch.paragraphIndex ?? await paragraphIndex(api, state);
+          const { paragraphs, next } = await index.page(include, position, ctx?.signal, started);
+          same(state, await api.documents.state(state.path));
+          same(state, epoch);
+          if (epochs.get(state.path) !== epoch) throw new ToolError('CURSOR_STALE', 'Document changed.', true);
+          epoch.paragraphIndex = index;
+          const cursor = next === null ? null : remember({ kind: name, epoch: epoch.id, binding, position: next });
+          return withWorkingCopySource({ content: [{ type: 'text', text: L({ ko: '문단 열거 완료', en: 'Paragraphs listed' }) }],
+            structuredContent: { path: state.path, revision: state.revision, paragraphs, cursor }, _meta: resource(epoch) });
+        }
+        if (name === 'inspect_table_cells') {
+          const { epoch } = await open(args?.path, ctx?.caller);
+          const snapshot = { ...epoch }, queries = (args?.paragraph_contains ?? []) as string[];
+          const tables = await tablesOf(epoch);
+          const body = queries.length || tables.length ? await api.query.paragraphs(snapshot.path) : [];
+          same(snapshot, await api.documents.state(snapshot.path));
+          const grid = inspectTableCells(tables, body, queries);
+          return withWorkingCopySource({ content: [{ type: 'text', text: L({ ko: '표 구조 확인 완료', en: 'Table inspection complete' }) }],
+            structuredContent: { path: snapshot.path, revision: snapshot.revision, ...grid }, _meta: resource(snapshot) });
+        }
         if (name === 'read_document') return withWorkingCopySource(await read(args ?? {}, ctx));
         if (name === 'find_text') return withWorkingCopySource(await find(args ?? {}, ctx));
         if (edits && EDIT_TOOL_NAMES.includes(name)) {
@@ -891,7 +965,7 @@ function createUnwrappedProvider(api: HwpHandsApiV1, options: AgentProviderOptio
         if (edits && name === 'check_before_save') return await edits.check(args ?? {}, ctx ?? {});
         if (commits && COMMIT_TOOL_NAMES.includes(name)) return failure(new ToolError('INVALID_ARGUMENT', L({ ko: '저장은 host의 저장 승인 절차로만 할 수 있다.', en: "Saving is only available through the host save approval flow." }), false));
         return failure(new ToolError('INVALID_ARGUMENT', L({ ko: '사용할 수 없는 도구다. available의 이름을 확인하라.', en: "This tool is unavailable. Check the names in available." }), true, undefined,
-          { available: [...DESCRIPTOR_TOOLS, ...(edits ? [...EDIT_TOOLS, CHECK_TOOL] : [])].map(tool => tool.name!), suggestion: L({ ko: 'describe()에서 현재 도구 목록을 다시 확인하라.', en: "Check the current tool list again with describe()." }) }));
+          { available: [...DESCRIPTOR_TOOLS, ...(edits ? [...EDIT_TOOLS, CHECK_TOOL] : [])].filter(tool => (tool._meta as JsonObject)?.['dev.agentinterop/group'] !== 'internal').map(tool => tool.name!), suggestion: L({ ko: 'describe()에서 현재 도구 목록을 다시 확인하라.', en: "Check the current tool list again with describe()." }) }));
       } catch (error) { return failure(error); }
       })());
     },
@@ -902,7 +976,7 @@ function createUnwrappedProvider(api: HwpHandsApiV1, options: AgentProviderOptio
       edits?.dispose(); commits?.dispose();
       unsubscribeEpochs(); unsubscribeApplied?.(); unsubscribePrivacy?.();
       await Promise.all([...held.keys()].map(release));
-      epochs.clear(); cursors.clear();
+      epochs.clear(); cursors.clear(); leftovers.clear(); layoutFacts.clear();
     },
   };
 }

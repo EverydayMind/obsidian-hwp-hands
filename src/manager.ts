@@ -94,6 +94,14 @@ const STRUCTURE_PAGE_MAX_ITEMS = 500;
 const INPUT_GROUP_IDLE_MS = 300;
 const EVENT_TYPES = new Set<string>(['opened', 'changed', 'saved', 'reloaded', 'conflict', 'closed', 'renamed']);
 const HASH_PATTERN = /^[a-f0-9]{64}$/;
+function withRestoredMark(error: unknown): unknown {
+  if (!(error instanceof HwpHandsError) || error.code !== 'VERIFY_FAILED' || error.restored !== undefined) return error;
+  const copy = new HwpHandsError(error.code, error.message, error.details);
+  if (error.stack !== undefined) copy.stack = error.stack;
+  Object.defineProperty(copy, 'cause', { value: error, configurable: true, writable: true });
+  Object.defineProperty(copy, 'restored', { value: true });
+  return copy;
+}
 const hash = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('hex');
 const actionSize = (action: RecoveryAction): number => Buffer.byteLength(JSON.stringify(action), 'utf8');
 const actionsSize = (actions: RecoveryAction[]): number => 2 + actions.reduce((bytes, action, index) => bytes + actionSize(action) + (index ? 1 : 0), 0);
@@ -161,7 +169,7 @@ function recoveryRecordHash(recovery: Omit<RecoveryV2, 'recordHash'>): string {
   return hash(Buffer.from(JSON.stringify(metadata), 'utf8'));
 }
 function validateRecoveryActions(value: unknown): { actions: RecoveryAction[]; commandCount: number } {
-const commandTypes = new Set(['insertText', 'insertLineBreak', 'insertTab', 'pasteHtml', 'deleteText', 'replaceParagraph', 'replaceRange', 'deleteRange', 'splitParagraph', 'mergeParagraph', 'deleteParagraphAt', 'replaceText', 'insertParagraph', 'insertCellParagraph', 'deleteParagraph', 'setCellText', 'setField', 'setFieldById', 'insertClickHereField', 'updateField', 'removeField', 'formatText', 'formatParagraph', 'setParagraphStyle', 'setParagraphList', 'createStyle', 'updateStyle', 'deleteStyle', 'createNumbering', 'createTable', 'insertTableRow', 'deleteTableRow', 'insertTableColumn', 'deleteTableColumn', 'mergeTableCells', 'splitTableCell', 'resizeTableCells', 'setTableProperties', 'setCellProperties', 'transposeTable', 'splitTable', 'mergeTableWithNext', 'deleteTable', 'setTableFormula', 'insertNote', 'deleteNote', 'setEndnoteShape', 'applyHeaderFooterTemplate', 'deleteHeaderFooter', 'insertPageBreak', 'setPageSettings', 'setPageHide', 'insertNewNumber', 'addBookmark', 'renameBookmark', 'deleteBookmark', 'setColumnSettings', 'setPageBorderFill', 'setSectionDefinition', 'insertEquation', 'insertPicture', 'insertShape', 'setObjectProperties', 'setObjectZOrder', 'groupObjects', 'ungroupObject', 'deleteObject']);
+const commandTypes = new Set(['insertText', 'insertLineBreak', 'insertTab', 'pasteHtml', 'deleteText', 'replaceParagraph', 'replaceRange', 'deleteRange', 'splitParagraph', 'mergeParagraph', 'deleteParagraphAt', 'replaceText', 'insertParagraph', 'applyParagraphFormat', 'insertCellParagraph', 'deleteParagraph', 'setCellText', 'setField', 'setFieldById', 'insertClickHereField', 'updateField', 'removeField', 'formatText', 'formatParagraph', 'setParagraphStyle', 'setParagraphList', 'createStyle', 'updateStyle', 'deleteStyle', 'createNumbering', 'createTable', 'insertTableRow', 'deleteTableRow', 'insertTableColumn', 'deleteTableColumn', 'mergeTableCells', 'splitTableCell', 'resizeTableCells', 'setTableProperties', 'setCellProperties', 'transposeTable', 'splitTable', 'mergeTableWithNext', 'deleteTable', 'setTableFormula', 'insertNote', 'deleteNote', 'setEndnoteShape', 'applyHeaderFooterTemplate', 'deleteHeaderFooter', 'insertPageBreak', 'setPageSettings', 'setPageHide', 'insertNewNumber', 'addBookmark', 'renameBookmark', 'deleteBookmark', 'setColumnSettings', 'setPageBorderFill', 'setSectionDefinition', 'insertEquation', 'insertPicture', 'insertShape', 'setObjectProperties', 'setObjectZOrder', 'groupObjects', 'ungroupObject', 'deleteObject']);
   if (!Array.isArray(value) || value.length > MAX_RECOVERY_ACTIONS) throw new HwpHandsError('VERIFY_FAILED', L({ ko: '복구 기록의 작업 수가 올바르지 않습니다.', en: "Invalid recovery action count." }));
   commandTypes.add('formatRange'); commandTypes.add('formatCellBlock'); commandTypes.add('setFields'); commandTypes.add('setFieldsAt');
   let commandCount = 0;
@@ -259,7 +267,7 @@ export function unapprovedAiEdits(record: Recovery): number {
 }
 /** One applied (not dry-run) transaction, as the manager recorded it. */
 export interface AppliedEdit { path: string; sessionId: string; revisionBefore: number; revisionAfter: number; commands: Command[]; actor: EditActor['kind'] }
-interface Session { path: string; sessionId: string; engine: EnginePort; followingSignature?: { revision: number; page: number; value: string }; pageCount: number; revision: number; references: number; legacyReferences: number; idleTimer?: ReturnType<typeof setTimeout>; dirty: boolean; conflict: boolean; baseHash: string; sourceGuard: HwpSourceGuard; sectionTails: SectionTailsInspection; undo: number[]; redo: number[]; origins: Map<number, number>; actorLedger: EditActorLedger; seed: Uint8Array; actions: RecoveryAction[]; actionBytes: number; commandCount: number; checkpointAttempt?: { seed: Uint8Array; actionCount: number; actionBytes: number; result: 'success' | 'validation-failed' }; historyLimit: number; journalSequence?: number; journalTailHash?: string; journalActionCount: number; journalNeedsRewrite?: boolean; journalIntendedSaveHash?: string; activeGroup?: { id: string; snapshot: number; lastAt: number; lastCommand: Command; actor: EditActor }; /** Since the working copy last matched the file: undefined = no edit, an id = only this AI actor's own edits, null = anything else. */ soleAiActor?: string | null; /** Its unsaved changes were replayed from an earlier run's recovery record and nobody was asked yet. */ recoveredUnasked?: boolean; /** An earlier version's record, proven saved, was archived while this session opened and nobody was told yet. */ archivedRecovery?: { pluginVersion: string; engineVersion: string; archive: string }; capabilityCache?: DocumentCapabilities; writePreflight?: SaveFormatCapability; queryCache: Map<string, { value: unknown; bytes: number }>; queryCacheBytes: number; typingCarry: Map<string, { value: unknown; bytes: number }> }
+interface Session { renderingEpoch?: number; path: string; sessionId: string; engine: EnginePort; followingSignature?: { revision: number; page: number; value: string }; pageCount: number; revision: number; references: number; legacyReferences: number; idleTimer?: ReturnType<typeof setTimeout>; dirty: boolean; conflict: boolean; baseHash: string; sourceGuard: HwpSourceGuard; sectionTails: SectionTailsInspection; undo: number[]; redo: number[]; origins: Map<number, number>; actorLedger: EditActorLedger; seed: Uint8Array; actions: RecoveryAction[]; actionBytes: number; commandCount: number; checkpointAttempt?: { seed: Uint8Array; actionCount: number; actionBytes: number; result: 'success' | 'validation-failed' }; historyLimit: number; journalSequence?: number; journalTailHash?: string; journalActionCount: number; journalNeedsRewrite?: boolean; journalIntendedSaveHash?: string; activeGroup?: { id: string; snapshot: number; lastAt: number; lastCommand: Command; actor: EditActor }; /** Since the working copy last matched the file: undefined = no edit, an id = only this AI actor's own edits, null = anything else. */ soleAiActor?: string | null; /** Its unsaved changes were replayed from an earlier run's recovery record and nobody was asked yet. */ recoveredUnasked?: boolean; /** An earlier version's record, proven saved, was archived while this session opened and nobody was told yet. */ archivedRecovery?: { pluginVersion: string; engineVersion: string; archive: string }; capabilityCache?: DocumentCapabilities; writePreflight?: SaveFormatCapability; queryCache: Map<string, { value: unknown; bytes: number }>; queryCacheBytes: number; typingCarry: Map<string, { value: unknown; bytes: number }> }
 interface PathTransition { prefixes: string[]; promise: Promise<void>; release: () => void }
 type VerificationDetails = Omit<VerificationReport, keyof State>;
 interface PreservationBuckets { buckets: Record<string, unknown>; coverageWarnings: string[] }
@@ -280,6 +288,14 @@ export function preservationStructureEqual(before: unknown, after: unknown): boo
   });
   return JSON.stringify(source) === JSON.stringify({ ...exported, controls });
 }
+// Internal disk-only inspection. Keep the public v1 API and its working sessions unchanged.
+type DiskInspection = <T>(input: string, inspect: (sha256: string, parse: () => Promise<EnginePort>) => Promise<T>) => Promise<T>;
+// A CSS refresh invalidates in-progress layout traversals without changing the document revision.
+const renderingEpochs = new WeakMap<HwpHandsApiV1, (path: string) => number>();
+export const renderingEpoch = (api: HwpHandsApiV1, path: string) => renderingEpochs.get(api)?.(path) ?? 0;
+const diskInspections = new WeakMap<HwpHandsApiV1, DiskInspection>();
+export const diskInspectionFor = (api: HwpHandsApiV1) => diskInspections.get(api);
+
 export class DocumentManager {
   readonly api: HwpHandsApiV1;
   private readonly sessions = new Map<string, Session>();
@@ -424,7 +440,7 @@ export class DocumentManager {
         tables: path => run(path, s => s.engine.tables()),
         tableCoverage: (path, table, context) => run(path, async s => {
           this.expectQueryContext(s, context); this.expectAddressContext(s, table);
-          const key = `table-coverage:${s.revision}:${table.section}:${table.paragraph}:${table.control}`;
+          const key = `table-coverage:${s.revision}:${JSON.stringify([table.section, table.paragraph, table.cellPath, table.containerKinds, table.control])}`;
           return { sessionId: s.sessionId, revision: s.revision, ...await this.cachedQuery(s, key, () => s.engine.tableCoverage(table)) };
         }),
         fields: path => run(path, s => s.engine.fields()),
@@ -534,6 +550,21 @@ export class DocumentManager {
         this.listeners.get(type)!.add(listener); return () => { this.listeners.get(type)?.delete(listener); };
       } }
     };
+    renderingEpochs.set(this.api, path => this.sessions.get(path)?.renderingEpoch ?? 0);
+    diskInspections.set(this.api, (input, inspect) => this.run(input, async path => {
+      const bytes = this.storage.readBounded
+        ? await this.storage.readBounded(path, this.options.maxFileBytes)
+        : await this.storage.read(path);
+      let engine: EnginePort | undefined;
+      try {
+        return await inspect(hash(bytes), async () => {
+          const guard = hwpSourceGuard(path, bytes);
+          if (guard === 'tracked') assertHwpSourceSafe(guard);
+          await this.engineProvider.initialize();
+          return engine ??= await this.engineProvider.parse(bytes);
+        });
+      } finally { await engine?.free(); }
+    }));
   }
   /** Internal display projection. The transferable is never placed in the query cache. */
   renderCanvasPage(path: string, page: number, scale: number, context: QueryContext, options?: PageRenderOptions) {
@@ -627,7 +658,10 @@ export class DocumentManager {
   }
   invalidateRenderingCaches(path?: string): void {
     const selected = path === undefined ? [...this.sessions.values()] : [this.sessions.get(documentPath(path))].filter((session): session is Session => !!session);
-    for (const s of selected) this.clearQueryCache(s, key => key.startsWith('layout:') || key.startsWith('render:'));
+    for (const s of selected) {
+      s.renderingEpoch = (s.renderingEpoch ?? 0) + 1;
+      this.clearQueryCache(s, key => key.startsWith('layout:') || key.startsWith('render:'));
+    }
   }
   private maxRecoveryBytes(): number { return Math.max(1024 * 1024, this.options.maxFileBytes * 2); }
   private decodeRecovery(record: Recovery, path: string): DecodedRecovery {
@@ -1299,12 +1333,16 @@ export class DocumentManager {
       return { ...this.state(s), changedPages, pageCountBefore: oldPageCount, pageCountAfter, pageCountDelta, results };
     } catch (error) {
       s.actorLedger.setCurrent(previousActors);
-      if (before !== undefined && !restored) { await s.engine.restore(before); restored = true; }
+      let rolledBack = restored;
+      if (before !== undefined && !restored) {
+        try { await s.engine.restore(before); restored = true; rolledBack = true; }
+        catch (rollbackError) { throw new HwpHandsError('VERIFY_FAILED', L({ ko: '편집 실패 뒤 문서를 원상 복구하지 못했습니다.', en: 'Could not restore the document after the edit failed.' }), { cause: String(error), rollback: String(rollbackError) }); }
+      }
       else if (continuation) {
-        try { await this.restoreInputGroup(s, groupId); }
+        try { await this.restoreInputGroup(s, groupId); rolledBack = true; }
         catch (rollbackError) { throw new HwpHandsError('VERIFY_FAILED', L({ ko: '입력 그룹 편집을 원상 복구하지 못했습니다.', en: "Could not restore the input group edit." }), { cause: String(error), rollback: String(rollbackError) }); }
       }
-      throw error;
+      throw rolledBack ? withRestoredMark(error) : error;
     } finally { if (restored && before !== undefined) await this.discardSnapshot(s, before); }
   }
   private async history(s: Session, expected: number, redo: boolean, guard?: () => void, fromAi = false): Promise<State> {
@@ -1317,7 +1355,15 @@ export class DocumentManager {
     try {
       guard?.(); await s.engine.restore(target); guard?.(); s.actorLedger.restore(target); s.pageCount = await s.engine.pages(); guard?.(); const action: RecoveryAction = { history: redo ? 'redo' : 'undo' }; s.actionBytes += actionSize(action) + (s.actions.length ? 1 : 0); s.actions.push(action);
       try { await this.persistRecovery(s); } catch (error) { s.actions.pop(); s.actionBytes -= actionSize(action) + (s.actions.length ? 1 : 0); throw error; }
-    } catch (error) { await s.engine.restore(current); s.actorLedger.setCurrent(previousActors); s.pageCount = previousPageCount; await this.discardSnapshot(s, current); s.origins.delete(current); throw error; }
+    } catch (error) {
+      let restored = false, rollbackError: unknown;
+      try { await s.engine.restore(current); restored = true; } catch (cause) { rollbackError = cause; }
+      s.actorLedger.setCurrent(previousActors); s.pageCount = previousPageCount;
+      if (restored) await this.discardSnapshot(s, current);
+      s.origins.delete(current);
+      if (!restored) throw new HwpHandsError('VERIFY_FAILED', L({ ko: '되돌리기·다시 하기 실패 뒤 문서를 원상 복구하지 못했습니다.', en: 'Could not restore the document after undo/redo failed.' }), { cause: String(error), rollback: String(rollbackError) });
+      throw withRestoredMark(error);
+    }
     from.pop(); await this.discardSnapshot(s, target); s.origins.delete(target); to.push(current); await this.trim(s, to);
     if (!fromAi || !s.dirty) s.soleAiActor = null;
     this.clearQueryCache(s); s.dirty = true; s.revision = ++this.sequence; s.capabilityCache = undefined; s.writePreflight = undefined; this.emit('changed', s, { origin: 'history' }); return this.state(s);
@@ -2125,7 +2171,12 @@ export class DocumentManager {
         if (!action || s.journalSequence === undefined || !s.journalTailHash) throw new HwpHandsError('VERIFY_FAILED', L({ ko: '복구 저널 append 위치를 확인할 수 없습니다.', en: "Cannot verify the recovery journal append position." }));
         const line = createRecoveryV3Line(s.journalSequence + 1, s.journalTailHash, action);
         if (Buffer.byteLength(`${JSON.stringify(line)}\n`, 'utf8') > maxBytes) throw new HwpHandsError('INVALID_ARGUMENT', LT({ ko: () => `복구 저널이 ${Math.round(maxBytes / 1024 / 1024)} MiB 제한을 초과합니다. 더 작은 단위로 편집하거나 저장하세요.`, en: () => `Recovery journal exceeds the ${Math.round(maxBytes / 1024 / 1024)} MiB limit. Edit in smaller batches or save.` }));
-        await this.storage.appendRecovery(path, line, maxBytes);
+        try { await this.storage.appendRecovery(path, line, maxBytes); }
+        catch (error) {
+          // The failed append may have left this sequence number on disk.
+          s.journalNeedsRewrite = true;
+          throw error;
+        }
         s.journalSequence = line.seq; s.journalTailHash = line.hash; s.journalActionCount = s.actions.length;
       }
       s.actorLedger.retainApprovals(actors.approved);

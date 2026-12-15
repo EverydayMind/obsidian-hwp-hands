@@ -1,5 +1,7 @@
+import {Plans} from './plan';
 import { LT, L } from '../i18n/locale';
-import { validateToolInput } from './tool-catalog';
+import { sampleBundle } from './sampleFormat';
+import { isPlanTool, likeIssue, validateToolInput } from './tool-catalog';
 import { domainErrorDetails, inputAt } from './error-details';
 import { isInputField } from './field-kinds';
 export { EDIT_TOOL_NAMES } from './tool-catalog';
@@ -24,6 +26,7 @@ import { computeRewrite, type RewriteComputeRequest, type RewriteComputeResult }
 type JsonObject = { [key: string]: Json };
 export interface ToolResult { content: Array<{ type: 'text'; text: string }>; structuredContent?: JsonObject; isError?: boolean; _meta?: JsonObject }
 export interface EditBridge {
+  pictures?: {configDir():string; read(path:string,max:number):Promise<Uint8Array>};
   /** DocumentManager.transactionFromAi: records the AI actor so unapproved AI changes are never autosaved. */
   transaction(path: string, commands: Command[], options: TransactionOptions, actorId: string, signal?: AbortSignal): Promise<Receipt>;
   /** DocumentManager.undoFromAi: the human-input check runs inside the document queue. */
@@ -36,7 +39,9 @@ export interface EditBridge {
   discard?(path: string, options: { expectedRevision: number; sessionId: string }, actorId: string, signal?: AbortSignal): Promise<State>;
 }
 export interface ResolvedTarget { kind: 'existing'; document: DocumentRef; revision: number }
-export interface EditContext { caller?: Caller; signal?: AbortSignal; target?: ResolvedTarget; observations?: string[];
+export interface EditContext {
+  planApproval?: { plan_id:string; planDigest:string; revision:number; incarnation:string };
+  caller?: Caller; signal?: AbortSignal; target?: ResolvedTarget; observations?: string[];
   /** Internal, set from the validated tool input, never a host authorization token. */
   preview?: boolean;
   /** Internal only: a human may approve one otherwise rejected text replacement. */
@@ -154,9 +159,9 @@ class PreviewReady extends Error {
   constructor(readonly result: Receipt, readonly commands: string[], readonly changed: Change[], readonly summary?: string) { super('preview'); }
 }
 interface Match { paragraph: Paragraph; handle: string; offsets: number[] }
-type Receipter = (applied: 'yes' | 'no' | 'unknown', extra?: JsonObject) => JsonObject;
-type Fail = (code: string, message: string, retryable: boolean, extra?: JsonObject, meta?: JsonObject) => never;
-type CallerContext = EditContext & { caller: Caller };
+export type Receipter = (applied: 'yes' | 'no' | 'unknown', extra?: JsonObject) => JsonObject;
+export type Fail = (code: string, message: string, retryable: boolean, extra?: JsonObject, meta?: JsonObject) => never;
+export type CallerContext = EditContext & { caller: Caller };
 type Change = { handle: string; before: string; after: string };
 type NextRole = 'inserted' | 'changed' | 'before' | 'after' | 'table';
 type NextHandle = { handle: string; text: string; role: NextRole };
@@ -168,6 +173,7 @@ const target = (address: BodyAddress): BodyAddress => ({ kind: 'body', section: 
 
 export class AgentEdits {
   readonly observations: Observations;
+  private plans = new Plans();
   /** The last AI edit per document: only that one can be undone, and only while nothing happened after it. */
   private readonly last = new Map<string, { conversation: string; sessionId: string; revision: number; selection?: { range: AllowedRange; before: AllowedRange } }>();
   /** What this layer applied to each document since its last save, for check_before_save. A person may have undone some of it. */
@@ -215,7 +221,7 @@ export class AgentEdits {
       if (!path || !sessionId) return {};
       const documentEpoch = epoch?.id ?? document?.documentEpoch ?? 'unknown';
       return { 'dev.agentinterop/resource': { path, sessionId, documentEpoch, revision: state?.revision ?? ctx.target?.revision ?? 0 },
-        'dev.agentinterop/sessionEdit': { applied, path, sessionId, documentEpoch, revisionBefore: state?.revision ?? ctx.target?.revision ?? 0, changedHandles: [], changedPages: [], ...extra } };
+        'dev.agentinterop/sessionEdit': { applied, path, sessionId, documentEpoch, revisionBefore: state?.revision ?? ctx.target?.revision ?? 0, ...(isPlanTool(name)&&applied==='no'?{revisionAfter:state?.revision??ctx.target?.revision??0}:{}), changedHandles: [], changedPages: [], ...extra } };
     };
     try {
       if (!ctx.caller || !ctx.target) throw new EditError('TARGET_REQUIRED', L({ ko: '편집 대상이 확정되지 않았다. host가 대상을 확정한 뒤 다시 호출해야 한다.', en: "The edit target is unresolved. The host must resolve it before calling again." }), false);
@@ -228,6 +234,7 @@ export class AgentEdits {
         throw new EditError('TARGET_MISMATCH', L({ ko: '승인된 문서와 지금 열린 문서가 다르다. 편집하지 않았다.', en: "The open document differs from the approved document. Nothing was edited." }), false);
       }
       const issue = validateToolInput(name, args);
+      if (issue && isPlanTool(name) && issue.details.rule==='maxItems') throw new EditError('LIMIT_EXCEEDED',issue.message,false,issue.details,receipt('no'));
       if (issue) throw new EditError('INVALID_ARGUMENT', issue.message, true, issue.details, receipt('no', { operationId: operationId([state.path, name, args]) }));
       const runCtx: CallerContext = { ...ctx, caller: ctx.caller, preview: args.preview === true,
         formatException: name === 'replace_text' || name === 'edit_paragraphs', formatExceptionApplied: false };
@@ -256,16 +263,19 @@ export class AgentEdits {
       const reason = host && error.details && typeof error.details === 'object' ? (error.details as { reason?: unknown }).reason : undefined;
       const code = known ? error.code : reason === 'format-preservation' ? 'FORMAT_PRESERVATION_REQUIRED' : reason === 'human-input' ? 'HUMAN_EDITING' : reason === 'anchored-content' ? 'PROTECTED_CONTENT' : reason === 'first-paragraph' ? 'UNSUPPORTED_TARGET'
         : host && (error.code === 'NOT_FOUND' || error.code === 'INVALID_PATH') ? 'TARGET_REQUIRED' : host ? error.code : 'ENGINE_ERROR';
-      const retryable = known ? error.retryable : code === 'HUMAN_EDITING' || code === 'REVISION_CONFLICT';
+      const retryable = isPlanTool(name)&&args.mode==='apply'?false:known ? error.retryable : code === 'HUMAN_EDITING' || code === 'REVISION_CONFLICT';
       const message = known ? error.message
         : code === 'HUMAN_EDITING' ? L({ ko: '사람이 이 문서에 입력 중이라 편집하지 않았다. 잠시 뒤 다시 시도할 수 있다.', en: "A person is typing in this document, so nothing was edited. You can retry shortly." })
         : code === 'PROTECTED_CONTENT' ? L({ ko: '바꾸려는 문단에 누름틀·표·그림 같은 개체가 있어 편집하지 않았다. 이 문단은 사람이 화면에서 직접 고쳐야 한다.', en: "The paragraph contains fields, tables, pictures, or other objects, so nothing was edited. A person must edit this paragraph directly onscreen." })
         : code === 'UNSUPPORTED_TARGET' ? L({ ko: '구역의 첫 문단은 지울 수 없다. 편집하지 않았다.', en: "The first paragraph of a section cannot be deleted. Nothing was edited." })
         : code === 'REVISION_CONFLICT' ? L({ ko: '편집하는 사이 문서가 바뀌어 편집하지 않았다. 다시 읽고 시도하라.', en: "The document changed during editing. Nothing was edited; reread and retry." })
         : error instanceof Error ? error.message : L({ ko: '편집하지 못했다.', en: "Could not edit." });
-      // A failed rollback is the one case where the engine cannot say whether the document changed.
-      const applied = known ? error.applied : host && error.code === 'VERIFY_FAILED' ? 'unknown' : 'no';
-      return { isError: true, content: [{ type: 'text', text: message }], structuredContent: { code, retryable, ...domainErrorDetails(code, known ? error.extra : {}) },
+      // A failed rollback or unrestored VERIFY_FAILED is the case where the engine cannot say whether the document changed.
+      const applied = known ? error.applied : host && error.code === 'VERIFY_FAILED' && !error.restored ? 'unknown' : 'no';
+      // likeIssue already describes the input. Keep the generic recovery suggestion out of these facts.
+      const details = known && name === 'edit_paragraphs' && typeof error.extra.path === 'string' && error.extra.path.endsWith('.like')
+        ? error.extra : domainErrorDetails(code, known ? error.extra : {});
+      return { isError: true, content: [{ type: 'text', text: message }], structuredContent: { code, retryable, ...details },
         _meta: { 'dev.agentinterop/error': { code, retryable }, ...receipt(applied), ...(known ? error.meta : {}) } };
     }
   }
@@ -329,6 +339,13 @@ export class AgentEdits {
   }
 
   private run(name: string, args: JsonObject, ctx: CallerContext, state: State, epoch: EditEpoch, receipt: Receipter, guard?: SelectionGuard): Promise<ToolResult> {
+    if (isPlanTool(name)) {
+      const operation=operationId([state.path,name,args]),fail=this.failer(receipt,operation);
+      return this.plans.run(name,args,ctx,state,epoch,guard,this.env,this.observations,receipt,fail,
+        ()=>this.unchanged(state,epoch,fail),commands=>this.probe(ctx,state,epoch,commands),
+        c=>this.commit(name,ctx,state,epoch,receipt,operation,c.commands,c.rows.filter(r=>r.receipt.status==='applied').map(r=>({handle:r.blocks.at(-1)!.location,before:r.receipt.before,after:r.receipt.after})),
+          {structural:!!c.moves.length || !!c.structures.length,summary:L({ko:'편집 계획 적용',en:'Applied edit plan'}),marks:c.rewrites.map(r=>({address:r.paragraph.address}))}));
+    }
     if (name === 'update_section') return this.section(args, ctx, state, epoch, receipt, guard);
     if (name === 'edit_styles') return this.styles(args, ctx, state, epoch, receipt, guard);
     if (name === 'edit_notes') return this.notes(args, ctx, state, epoch, receipt, guard);
@@ -491,12 +508,19 @@ export class AgentEdits {
     if (!Array.isArray(list) || !list.length || list.length > MAX_OPERATIONS) return fail('INVALID_ARGUMENT', LT({ ko: () => `operations는 1~${MAX_OPERATIONS}개의 배열이어야 한다.`, en: () => `operations must be an array of 1–${MAX_OPERATIONS} items.` }), true, inputAt('operations', { allowed: { minItems: 1, maxItems: MAX_OPERATIONS } }));
     // eslint-disable-next-line no-control-regex -- HWP operations reject control characters.
     const bad = (value: unknown): boolean => typeof value !== 'string' || /[\u0000-\u001f\u007f]/.test(value);
-    type Operation = { action: 'set' | 'insert_after' | 'insert_before' | 'delete'; target: string; text?: string; expectedText?: string; lines?: string[]; style?: string };
+    type Operation = { action: 'set' | 'insert_after' | 'insert_before' | 'delete'; target: string; text?: string; expectedText?: string; lines?: string[]; style?: string; like?: string };
+    const rejectLike = (index: number, value: string, code: 'HANDLE_EXPIRED' | 'UNSUPPORTED_TARGET', fact: string): never => {
+      const expired = code === 'HANDLE_EXPIRED';
+      const issue = likeIssue(index, value, expired ? 'current-handle' : 'supported-target', fact);
+      return fail(code, issue.message, expired, issue.details);
+    };
     const operations: Operation[] = list.map((raw, index) => {
       const item = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}), action = item.action, target = item.target, at = `operations[${index}]`;
       if (action !== 'set' && action !== 'insert_after' && action !== 'insert_before' && action !== 'delete') return fail('INVALID_ARGUMENT', LT({ ko: () => `${at}.action은 set, insert_after, insert_before, delete 중 하나다.`, en: () => `${at}.action must be set, insert_after, insert_before, or delete.` }), true,
         inputAt(`${at}.action`, { allowed: ['set', 'insert_after', 'insert_before', 'delete'] }));
       if (typeof target !== 'string' || !target.startsWith(`${epoch.id}:`)) return fail('HANDLE_EXPIRED', LT({ ko: () => `${at}.target의 핸들이 지금 문서 상태의 것이 아니다. 다시 읽어 새 핸들을 써라.`, en: () => `${at}.target handle does not belong to the current document state. Reread and use a fresh handle.` }), true, inputAt(`${at}.target`));
+      if (typeof item.like === 'string' && !item.like.startsWith(`${epoch.id}:`)) return rejectLike(index, item.like, 'HANDLE_EXPIRED',
+        L({ ko: '지금 문서 상태의 문단 핸들이 아니다.', en: 'This is not a paragraph handle for the current document state.' }));
       const style = item.style === undefined ? {} : { style: item.style as string };
       if (item.style !== undefined && (action === 'delete' || bad(item.style) || !(item.style as string).length)) return fail('INVALID_ARGUMENT', LT({ ko: () => `${at}.style은 set·insert_after·insert_before에만 주는 문단 스타일 이름이다.`, en: () => `${at}.style is a paragraph style name for set, insert_after, or insert_before only.` }), true, inputAt(`${at}.style`));
       if (action === 'set') {
@@ -522,14 +546,18 @@ export class AgentEdits {
       });
       if (!source && markdown >= 0) return fail('INVALID_ARGUMENT', L({ ko: '삽입 문단에 Markdown 표 행을 넣을 수 없다. insert_table에 before 또는 after와 rows: [["열1", "열2"], ["값1", "값2"]]를 줘라. 제목 앞에 넣으려면 before에 그 제목 문단을 준다.', en: 'Inserted paragraphs cannot contain Markdown table rows. Call insert_table with before or after and rows: [["Column 1", "Column 2"], ["Value 1", "Value 2"]]. To insert before a heading, pass that heading paragraph as before.' }), true,
         inputAt(`${at}.paragraphs[${markdown}]`));
-      return { action, target, lines: lines as string[], ...style };
+      return { action, target, lines: lines as string[], like: item.like as string | undefined, ...style };
     });
     const exclusive = operations.filter(item => item.action === 'delete').map(item => item.target);
     const seen = new Set<string>();
     for (const [index, item] of operations.entries()) {
       const key = `${item.action}|${item.target}`;
-      if (seen.has(key) || (item.action !== 'delete' && exclusive.includes(item.target))) return fail('INVALID_ARGUMENT', LT({ ko: () => `${item.target}에 겹치는 작업이 있다. 한 문단에는 같은 작업을 한 번만, 지우는 문단에는 다른 작업을 주지 않는다.`, en: () => `Overlapping operations on ${item.target}. Apply each action only once per paragraph; a deleted paragraph cannot have other actions.` }), true,
-        inputAt(`operations[${index}].target`, { rule: 'one action per paragraph' }));
+      if (seen.has(key) || (item.action !== 'delete' && exclusive.includes(item.target))) {
+        const hint = seen.has(key) && (item.action === 'insert_before' || item.action === 'insert_after')
+          ? L({ ko: ' insert_after·insert_before는 한 연산의 paragraphs에 여러 문단을 순서대로 받는다.', en: " insert_after/insert_before accept several paragraphs, in order, in one operation's paragraphs." }) : '';
+        return fail('INVALID_ARGUMENT', LT({ ko: () => `${item.target}에 겹치는 작업이 있다. 한 문단에는 같은 작업을 한 번만, 지우는 문단에는 다른 작업을 주지 않는다.`, en: () => `Overlapping operations on ${item.target}. Apply each action only once per paragraph; a deleted paragraph cannot have other actions.` }) + hint, true,
+          inputAt(`operations[${index}].target`, { rule: 'one action per paragraph' }));
+      }
       seen.add(key);
     }
     const all = await this.env.api.query.paragraphs(epoch.path, { includeCells: true });
@@ -537,14 +565,34 @@ export class AgentEdits {
     if (current.sessionId !== state.sessionId || current.revision !== state.revision) return fail('REVISION_CONFLICT', L({ ko: '읽는 사이 문서가 바뀌었다. 다시 시도하라.', en: "The document changed during reading. Try again." }), true);
     const handles = await this.env.handles(epoch, all), byHandle = new Map(handles.map((handle, index) => [handle, all[index]]));
     const shown = this.observations.shown(ctx.caller, ctx.observations, state);
+    const directCell = (handle: string, p: Paragraph) => /:t\d+:r\d+c\d+\.p\d+$/.test(handle)
+      && p.address.cellPath?.length === 1 && !p.address.containerKinds?.includes('textBox');
+    const formats = operations.some(item => item.like !== undefined)
+      ? new Map((await this.env.api.query.formatting(epoch.path, { pages: [], runs: 'model' })).paragraphs.map(p => [p.nodePath, p]))
+      : undefined;
+    if (formats) await this.unchanged(state, epoch, fail);
     const resolved = operations.map((item, index) => {
       const paragraph = byHandle.get(item.target), root = !!paragraph && !paragraph.address.cellPath?.length;
       if (!paragraph) return fail('HANDLE_EXPIRED', LT({ ko: () => `${item.target}은 본문이나 표 셀의 문단 핸들이 아니다. read_document가 준 문단 핸들을 써라.`, en: () => `${item.target} is not a body or table-cell paragraph handle. Use a paragraph handle from read_document.` }), true, inputAt(`operations[${index}].target`));
       if (!root && source?.tool === 'apply_draft') return fail('UNSUPPORTED_TARGET', L({ ko: '초안 채택은 본문 문단 기준으로만 지원한다.', en: "Draft acceptance is supported only relative to body paragraphs." }), false, inputAt(`operations[${index}].target`));
-      const cell = /:t\d+:r\d+c\d+\.p\d+$/.test(item.target);
-      if (!root && (!cell || paragraph.address.cellPath?.length !== 1 || paragraph.address.containerKinds?.includes('textBox')))
+      if (!root && !directCell(item.target, paragraph))
         return fail('UNSUPPORTED_TARGET', LT({ ko: () => `${item.target}: 글상자와 중첩 표 안은 편집하지 않는다.`, en: () => `${item.target}: text boxes and nested tables are not edited.` }), false, inputAt(`operations[${index}].target`));
-      return { ...item, paragraph };
+      if (item.like === undefined) return { ...item, paragraph, format: undefined };
+      if (!root) return rejectLike(index, item.like, 'UNSUPPORTED_TARGET', LT({
+        ko: () => `like는 본문 문단에 넣을 때만 받는다. ${item.target}는 표 칸 문단이다.`,
+        en: () => `like is only supported for body insertions. ${item.target} is a table-cell paragraph.`,
+      }));
+      const sample = byHandle.get(item.like);
+      if (!sample) return rejectLike(index, item.like, 'HANDLE_EXPIRED',
+        L({ ko: '지금 문서 상태의 문단 핸들이 아니다.', en: 'This is not a paragraph handle for the current document state.' }));
+      if (sample.address.cellPath?.length && !directCell(item.like, sample))
+        return rejectLike(index, item.like, 'UNSUPPORTED_TARGET',
+          L({ ko: '견본은 본문 또는 직접 표 칸 문단만 받는다.', en: 'Only body or direct table-cell paragraphs are supported as samples.' }));
+      const format = sample.nodePath && sampleBundle(sample.length, formats?.get(sample.nodePath));
+      if (!format) return rejectLike(index, item.like, 'UNSUPPORTED_TARGET', sample.length === 0
+        ? L({ ko: '견본 문단에 글자가 없어 글자 모양을 정할 수 없다.', en: 'The sample paragraph has no text, so its character shape cannot be determined.' })
+        : L({ ko: '견본 문단의 서식을 확정할 수 없다.', en: 'The sample paragraph format could not be determined.' }));
+      return { ...item, paragraph, format: format.ids };
     });
     // A whole paragraph is rewritten or removed only if the model saw all of it; an insertion needs its anchor seen.
     const unseen = resolved.filter(item => {
@@ -631,6 +679,7 @@ export class AgentEdits {
       else item.lines!.forEach((text, offset) => {
         const at = index + offset + (item.action === 'insert_after' ? 1 : 0);
         commands.push({ type: 'insertParagraph', section, index: at, text, ...like });
+        if (item.format) commands.push({ type: 'applyParagraphFormat', section, index: at, ...item.format });
         // The style lands on the new paragraph before any later command (always at or before this position) can move it.
         if (item.style !== undefined) commands.push({ type: 'setParagraphStyle', target: { section, paragraph: at }, styleId: styleIds.get(item.style)! });
       });
@@ -1658,16 +1707,17 @@ export class AgentEdits {
 
   /** Reload, rename and close end everything this layer knew about the session. */
   sessionEnded(path: string, sessionId: string): void {
+    this.plans.ended(sessionId);
     this.last.delete(path); this.log.delete(path); this.checks.delete(path); this.env.marks?.clear(path);
     this.clearFormatApprovals(item => item.path === path || item.sessionId === sessionId);
     this.observations.forget(item => item.sessionId === sessionId);
   }
   documentChanged(path: string, sessionId: string): void { this.clearFormatApprovals(item => item.path === path && item.sessionId === sessionId); }
-  released(caller: Caller): void { this.observations.forget(item => item.conversation === conversationOf(caller)); this.clearFormatApprovals(item => item.conversation === conversationOf(caller)); }
+  released(caller: Caller): void { this.plans.release(conversationOf(caller)); this.observations.forget(item => item.conversation === conversationOf(caller)); this.clearFormatApprovals(item => item.conversation === conversationOf(caller)); }
   /** A save approves what was applied so far: the list for check_before_save starts again. */
   saved(path: string): void { this.log.delete(path); this.env.marks?.clear(path); }
   private clearFormatApprovals(predicate: (item: { path: string; sessionId: string; conversation: string }) => boolean): void {
     for (const [key, item] of this.formatApprovals) if (predicate(item)) { item.controller.abort(); this.formatApprovals.delete(key); }
   }
-  dispose(): void { this.clearFormatApprovals(() => true); this.last.clear(); this.log.clear(); this.checks.clear(); this.observations.clear(); }
+  dispose(): void { this.plans.clear(); this.clearFormatApprovals(() => true); this.last.clear(); this.log.clear(); this.checks.clear(); this.observations.clear(); }
 }
