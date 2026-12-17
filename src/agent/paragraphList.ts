@@ -123,6 +123,8 @@ function describe(entry: Entry, format: ParagraphFormatting | undefined, objects
         ? {
             row: cell.row,
             col: cell.col,
+            rowNumber: cell.row + 1,
+            colNumber: cell.col + 1,
             rowSpan: cell.rowSpan,
             colSpan: cell.colSpan,
             tableNth: nth!,

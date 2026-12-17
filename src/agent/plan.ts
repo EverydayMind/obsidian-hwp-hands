@@ -8,7 +8,7 @@ import { paragraphIndex, type AddressedParagraph } from './paragraphList';
 import { addressKey, cellText, formProtection, location, normalizeLabel } from './formOps';
 import { bulletChecks } from './checkOps';
 import { pageFits } from '../../contracts/agentinterop/edit-plan-v1.3/page-size';
-import { L } from '../i18n/locale';
+import { L, LT } from '../i18n/locale';
 import { HwpHandsError } from '../api';
 import type { Json, State, Command, Receipt, Paragraph, Table } from '../api';
 import type { EditEnvironment, EditEpoch, Observations, ToolResult, CallerContext, Fail, Receipter } from './edit';
@@ -242,7 +242,14 @@ export class Plans {
         const candidates = plan?.compiled.rows.find((r) => r.data.id === question)?.data.candidates as
           | Obj[]
           | undefined;
-        if (!candidates?.some((c) => c.option === option)) reject('INVALID_ARGUMENT');
+        if (!candidates?.some((c) => c.option === option)) {
+          const options = (candidates ?? []).map(c => c.option).filter((value): value is string => typeof value === 'string');
+          const shown = options.slice(0, 5).map(value => value.slice(0, 64)).join(', ');
+          fail('INVALID_ARGUMENT', LT({
+            ko: () => `계획을 적용하지 않았다. 현재 원문과 계획을 다시 확인하라. choices의 question에 해당하는 후보 ${options.length}개 중 앞 ${Math.min(options.length, 5)}개: ${shown || '(없음)'}. question은 연산 id, option은 해당 후보의 option으로 보낸다.`,
+            en: () => `Plan not applied. Check the current document and resolve again. Candidates for the choices question: first ${Math.min(options.length, 5)} of ${options.length}: ${shown || '(none)'}. Send the operation id as question and its candidate option as option.`,
+          }), false);
+        }
         choices.set(question, option);
       }
       const inserted = ops.reduce(
@@ -500,7 +507,10 @@ export class Plans {
     if (args.mode === 'resolve') {
       const n = Number(args.cursor ?? 1),
         p = pages[n - 1];
-      if (!p || String(n) !== (args.cursor ?? '1')) reject('INVALID_ARGUMENT');
+      if (!p || String(n) !== (args.cursor ?? '1')) fail('INVALID_ARGUMENT', LT({
+        ko: () => `계획을 적용하지 않았다. 현재 원문과 계획을 다시 확인하라. 이 계획의 cursor 쪽 범위는 1~${pages.length}이다. plan_id와 범위 안의 cursor로 resolve를 호출한다.`,
+        en: () => `Plan not applied. Check the current document and resolve again. The cursor page range for this plan is 1–${pages.length}. Call resolve with plan_id and a cursor in that range.`,
+      }), false);
       const meta = obs.record(ctx.caller, epoch, shown(p));
       for (const item of (meta['dev.agentinterop/observations'] ?? []) as Obj[]) p.tokens.add(item.token as string);
       if (p.tokens.size > 256) p.tokens.delete(p.tokens.values().next().value!);

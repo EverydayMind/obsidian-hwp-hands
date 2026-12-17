@@ -226,6 +226,13 @@ export class LayoutFacts {
     // A continuation keeps the first call's traversal; facts may narrow what is emitted.
     const { from, to } = saved ?? (args.pages ?? { from: 1, to: pageCount }) as { from: number; to: number };
     const toc = (args.toc ?? {}) as TocOptions;
+    const canonicalToc = (value: TocOptions | undefined) => JSON.stringify({
+      targets: value?.targets, contains: value?.contains, find: value?.find,
+    });
+    const ignored = saved ? [
+      ...(args.pages !== undefined && ((args.pages as { from: number; to: number }).from !== saved.from || (args.pages as { from: number; to: number }).to !== saved.to) ? ['pages'] : []),
+      ...(args.toc !== undefined && canonicalToc(toc) !== canonicalToc(saved.request.toc) ? ['toc'] : []),
+    ] : [];
     const full = saved?.full ?? (from === 1 && to === pageCount);
     const stale = () => new ToolError('CURSOR_STALE', L({ ko: '조판 cursor가 현재 요청과 맞지 않는다.', en: 'Layout cursor does not match this request.' }, this.locale), true);
     const conflict = () => new ToolError('REVISION_CONFLICT', L({ ko: '조판 조회 중 문서가 바뀌었다.', en: 'The document changed during layout traversal.' }, this.locale), true);
@@ -268,6 +275,10 @@ export class LayoutFacts {
     }, this.locale);
     const render = (stop?: 'time' | 'output') => {
       let text = estimate;
+      if (ignored.length) text += '\n' + LT({
+        ko: () => `cursor에 묶인 ${work.from}–${work.to}쪽 범위로 계속 읽었다. 받은 ${ignored.join('·')}는 사용하지 않았다.`,
+        en: () => `Continued with the cursor's page range ${work.from}–${work.to}. The supplied ${ignored.join(' and ')} was not used.`,
+      }, this.locale);
       const exclusion = facts.has('toc') ? work.exclusion : undefined;
       if (exclusion) {
         const { count: excluded, value } = exclusion;

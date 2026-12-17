@@ -6,7 +6,7 @@ import { L, type Locale } from '../i18n/locale';
 import { ToolError } from './editor';
 import { imageHeader } from './imageHeader';
 
-type Location = { section: number; paragraph: number; control?: number; row?: number; col?: number };
+type Location = { section: number; paragraph: number; control?: number; row?: number; col?: number; rowNumber?: number; colNumber?: number };
 type Item = {
   kind: 'paragraph' | 'cell' | 'picture';
   location: Location;
@@ -26,9 +26,11 @@ const order = (a: Location, b: Location) =>
   (a.row ?? 0) - (b.row ?? 0) ||
   (a.col ?? 0) - (b.col ?? 0);
 function positions(location: Location, templateLocation: Location) {
+  const numbered = (value: Location): Location => value.row === undefined || value.col === undefined ? value :
+    { ...value, rowNumber: value.row + 1, colNumber: value.col + 1 };
   return {
-    location,
-    templateLocation,
+    location: numbered(location),
+    templateLocation: numbered(templateLocation),
     match: order(location, templateLocation) ? ('moved' as const) : ('same_address' as const),
   };
 }
@@ -392,10 +394,12 @@ export class TemplateLeftovers {
     if (!entry || after.sessionId !== sessionId || after.revision !== revision) throw conflict();
     const { items, ...counts } = entry.data;
     const { compared: a, remaining: b } = counts;
+    // The coordinate sentence appears only when some result carries a cell coordinate, so other results stay unchanged.
+    const numbered = items.some(item => item.location.rowNumber !== undefined);
     const text = L(
       {
-        ko: `문단·칸·그림 순서\n견본 대조 ${a.paragraphs}·${a.cells}·${a.pictures}\n남은 수 ${b.paragraphs}·${b.cells}·${b.pictures}\n${current}쪽`,
-        en: `Paragraphs, cells, pictures\nTemplate compared: ${a.paragraphs}, ${a.cells}, ${a.pictures}\nRemaining: ${b.paragraphs}, ${b.cells}, ${b.pictures}\nPage ${current}`,
+        ko: `문단·칸·그림 순서\n${numbered ? 'location과 templateLocation의 row·col은 0 기반이다. rowNumber·colNumber는 1 기반이다.\n' : ''}견본 대조 ${a.paragraphs}·${a.cells}·${a.pictures}\n남은 수 ${b.paragraphs}·${b.cells}·${b.pictures}\n${current}쪽`,
+        en: `Paragraphs, cells, pictures\n${numbered ? 'The row and col in location and templateLocation are zero based; rowNumber and colNumber are one based.\n' : ''}Template compared: ${a.paragraphs}, ${a.cells}, ${a.pictures}\nRemaining: ${b.paragraphs}, ${b.cells}, ${b.pictures}\nPage ${current}`,
       },
       this.locale,
     );

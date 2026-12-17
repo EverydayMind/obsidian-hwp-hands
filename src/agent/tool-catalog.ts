@@ -540,16 +540,21 @@ export function validateToolInput(name: string, args: unknown): InputIssue | und
   }
   if (shape) return shape;
   const input = args as JsonObject;
+  const combine = (conflicts: InputIssue[]): InputIssue | undefined => {
+    if (conflicts.length < 2) return conflicts[0];
+    const joined = conflicts.map(item => item.message).join('\n');
+    if (joined.length <= 2000) return { ...conflicts[0], message: joined };
+    const shown: string[] = [];
+    for (const item of conflicts) {
+      const suffix = LT({ ko: () => `문제 ${conflicts.length}개 중 ${shown.length + 1}개 표시.`, en: () => `Showing ${shown.length + 1} of ${conflicts.length} problems.` });
+      if ([...shown, item.message, suffix].join('\n').length > 2000) break;
+      shown.push(item.message);
+    }
+    const suffix = LT({ ko: () => `문제 ${conflicts.length}개 중 ${shown.length}개 표시.`, en: () => `Showing ${shown.length} of ${conflicts.length} problems.` });
+    return { ...conflicts[0], message: [...shown, suffix].join('\n') };
+  };
   if (name === 'read_document') {
-    if (input.mode === 'sections') for (const key of ['target', 'runOffset', 'placeholders']) if (input[key] !== undefined)
-      return issue(key, 'not allowed for mode=sections', ['path', 'mode', 'limit', 'cursor']);
-    if (input.mode === 'styles') for (const key of ['target', 'runOffset', 'placeholders']) if (input[key] !== undefined)
-      return issue(key, 'not allowed for mode=styles', ['path', 'mode', 'limit', 'cursor']);
-    if (input.mode === 'notes') for (const key of ['target', 'runOffset', 'placeholders']) if (input[key] !== undefined)
-      return issue(key, 'not allowed for mode=notes', ['path', 'mode', 'limit', 'cursor']);
-    if (input.placeholders !== undefined && input.mode !== 'quality') return issue('placeholders', 'requires mode=quality', 'quality');
     if (input.mode === 'quality') {
-      for (const key of ['target', 'runOffset', 'cursor']) if (input[key] !== undefined) return issue(key, 'not allowed for mode=quality', ['path', 'mode', 'limit', 'placeholders']);
       const blank = (input.placeholders as string[] | undefined)?.findIndex(value => !value.trim());
       if (blank !== undefined && blank >= 0) return issue(`placeholders[${blank}]`, 'nonblank string', { minLength: 1 });
     }
@@ -560,34 +565,40 @@ export function validateToolInput(name: string, args: unknown): InputIssue | und
     if (!Object.keys(input[modes[0]] as JsonObject).length) return issue(modes[0], 'nonempty patch', true);
   }
   if (name === 'edit_styles') {
+    const conflicts: InputIssue[] = [];
     const required = input.action === 'create' ? 'name' : 'target';
-    if (input[required] === undefined) return issue(required, 'required for action', input.action);
-    if (input.action === 'create' && input.target !== undefined) return issue('target', 'not allowed for action', 'create');
-    for (const key of ['character', 'paragraph']) if (input[key] !== undefined && !Object.keys(input[key] as JsonObject).length) return issue(key, 'nonempty patch', true);
-    if (input.action === 'patch' && input.name === undefined && input.character === undefined && input.paragraph === undefined) return issue('$', 'nonempty patch', ['name', 'character', 'paragraph']);
+    if (input[required] === undefined) conflicts.push(issue(required, 'required for action', input.action));
+    if (input.action === 'create' && input.target !== undefined) conflicts.push(issue('target', 'not allowed for action', 'create'));
+    for (const key of ['character', 'paragraph']) if (input[key] !== undefined && !Object.keys(input[key] as JsonObject).length) conflicts.push(issue(key, 'nonempty patch', true));
+    if (input.action === 'patch' && input.name === undefined && input.character === undefined && input.paragraph === undefined) conflicts.push(issue('$', 'nonempty patch', ['name', 'character', 'paragraph']));
     // eslint-disable-next-line no-control-regex -- Style names must exclude HWP control characters.
-    if (input.name !== undefined && (!(input.name as string).trim() || /[\u0000-\u001f\u007f]/.test(input.name as string))) return issue('name', 'style name', L({ ko: '공백만/제어문자 제외', en: "Exclude whitespace-only values and control characters" }));
+    if (input.name !== undefined && (!(input.name as string).trim() || /[\u0000-\u001f\u007f]/.test(input.name as string))) conflicts.push(issue('name', 'style name', L({ ko: '공백만/제어문자 제외', en: "Exclude whitespace-only values and control characters" })));
     const character = input.character as JsonObject | undefined;
-    if (character?.fontLanguage !== undefined && character.fontFamily === undefined) return issue('character.fontLanguage', 'requires fontFamily', 'fontFamily');
-    if (character?.textColor !== undefined && !/^#[0-9a-f]{6}$/i.test(character.textColor as string)) return issue('character.textColor', 'color', '#RRGGBB');
+    if (character?.fontLanguage !== undefined && character.fontFamily === undefined) conflicts.push(issue('character.fontLanguage', 'requires fontFamily', 'fontFamily'));
+    if (character?.textColor !== undefined && !/^#[0-9a-f]{6}$/i.test(character.textColor as string)) conflicts.push(issue('character.textColor', 'color', '#RRGGBB'));
+    return combine(conflicts);
   }
   if (name === 'apply_draft') {
     const paragraphs = input.paragraphs as string[], accept = input.accept as number[];
     const seen = new Set<number>();
+    const conflicts: InputIssue[] = [];
     for (const [index, number] of accept.entries()) {
-      if (number > paragraphs.length) return issue(`accept[${index}]`, 'draft paragraph range', { minimum: 1, maximum: paragraphs.length });
-      if (seen.has(number)) return issue(`accept[${index}]`, 'unique draft paragraph', true);
+      if (number > paragraphs.length) { conflicts.push(issue(`accept[${index}]`, 'draft paragraph range', { minimum: 1, maximum: paragraphs.length })); continue; }
+      if (seen.has(number)) { conflicts.push(issue(`accept[${index}]`, 'unique draft paragraph', true)); continue; }
       seen.add(number);
     }
     // eslint-disable-next-line no-control-regex -- Paragraphs must exclude HWP control characters.
     for (const [index, text] of paragraphs.entries()) if (/[\u0000-\u001f\u007f]/.test(text))
-      return issue(`paragraphs[${index}]`, 'single paragraph text', L({ ko: '제어문자/줄바꿈 제외', en: "Exclude control characters and line breaks" }));
+      conflicts.push(issue(`paragraphs[${index}]`, 'single paragraph text', L({ ko: '제어문자/줄바꿈 제외', en: "Exclude control characters and line breaks" })));
+    return combine(conflicts);
   }
   if (name === 'edit_notes') {
     const required = input.action === 'insert' ? ['kind', 'offset'] : ['text'];
-    for (const key of required) if (input[key] === undefined) return issue(key, 'required for action', input.action);
+    const conflicts: InputIssue[] = [];
+    for (const key of required) if (input[key] === undefined) conflicts.push(issue(key, 'required for action', input.action));
     for (const key of ['kind', 'offset', 'text']) if (input[key] !== undefined && !required.includes(key))
-      return issue(key, 'not allowed for action', input.action);
+      conflicts.push(issue(key, 'not allowed for action', input.action));
+    if (conflicts.length) return combine(conflicts);
     // eslint-disable-next-line no-control-regex -- Paragraph text permits tabs but excludes other controls.
     if (typeof input.text === 'string' && /[\u0000-\u0008\u000a-\u001f\u007f]/.test(input.text)) return issue('text', 'single paragraph text', L({ ko: '문자열과 탭만 허용', en: "Only text and tabs allowed" }));
   }
@@ -596,25 +607,34 @@ export function validateToolInput(name: string, args: unknown): InputIssue | und
   if (name === 'update_table') {
     const modes = ['cells', 'checkBoxes', 'insertRowAfter', 'deleteRow', 'backgrounds', 'insertColumnAfter', 'deleteColumn', 'merge', 'split', 'deleteTable'].filter(key => input[key] !== undefined);
     if (input.match !== undefined || input.set !== undefined) modes.push('match+set');
-    if (modes.length !== 1) return issue('$', 'exactly one table operation', ['cells', 'checkBoxes', 'match+set', 'insertRowAfter', 'deleteRow', 'backgrounds', 'insertColumnAfter', 'deleteColumn', 'merge', 'split', 'deleteTable']);
-    if ((input.match === undefined) !== (input.set === undefined)) return issue(input.match === undefined ? 'match' : 'set', 'required together', ['match', 'set']);
-    if (input.count !== undefined && input.insertRowAfter === undefined) return issue('count', 'requires insertRowAfter', 'insertRowAfter');
-    if (input.overwrite !== undefined && input.cells === undefined && input.set === undefined) return issue('overwrite', 'requires cells or set', ['cells', 'set']);
+    const conflicts: InputIssue[] = [];
+    if (modes.length !== 1) conflicts.push(issue('$', 'exactly one table operation', ['cells', 'checkBoxes', 'match+set', 'insertRowAfter', 'deleteRow', 'backgrounds', 'insertColumnAfter', 'deleteColumn', 'merge', 'split', 'deleteTable']));
+    if ((input.match === undefined) !== (input.set === undefined)) conflicts.push(issue(input.match === undefined ? 'match' : 'set', 'required together', ['match', 'set']));
+    if (input.count !== undefined && input.insertRowAfter === undefined) conflicts.push(issue('count', 'requires insertRowAfter', 'insertRowAfter'));
+    if (input.overwrite !== undefined && input.cells === undefined && input.set === undefined) conflicts.push(issue('overwrite', 'requires cells or set', ['cells', 'set']));
+    if (conflicts.length) return combine(conflicts);
     for (const [index, item] of ((input.backgrounds ?? []) as JsonObject[]).entries()) {
       if (item.color !== 'none' && !/^#[0-9a-f]{6}$/i.test(item.color as string)) return issue(`backgrounds[${index}].color`, 'color', ['#RRGGBB', 'none']);
     }
   }
-  if (name === 'format_text' && input.match !== undefined) {
+  if (name === 'format_text') {
+    const conflicts: InputIssue[] = [];
+    if (input.match !== undefined) {
     const match = input.match as JsonObject;
-    if (!Object.keys(match).length) return issue('match', 'nonempty conditions', ['color', 'fontSizePt']);
-    if (match.color !== undefined && !/^#[0-9a-f]{6}$/i.test(match.color as string)) return issue('match.color', 'color', '#RRGGBB');
+    if (!Object.keys(match).length) conflicts.push(issue('match', 'nonempty conditions', ['color', 'fontSizePt']));
+    if (match.color !== undefined && !/^#[0-9a-f]{6}$/i.test(match.color as string)) conflicts.push(issue('match.color', 'color', '#RRGGBB'));
     for (const key of ['find', 'style', 'align', 'indentMm', 'lineSpacingPercent', 'spaceBeforePt', 'spaceAfterPt']) if (input[key] !== undefined)
-      return issue(key, 'not allowed with match', L({ ko: '글자 서식만 허용', en: "Only character formatting allowed" }));
+      conflicts.push(issue(key, 'not allowed with match', L({ ko: '글자 서식만 허용', en: "Only character formatting allowed" })));
+    }
+    for (const key of ['color', 'highlight']) {
+      if (input[key] !== undefined && !/^#[0-9a-f]{6}$/i.test(input[key] as string)) conflicts.push(issue(key, 'color', '#RRGGBB'));
+    }
+    return combine(conflicts);
   }
-  if (name === 'format_text') for (const key of ['color', 'highlight']) {
-    if (input[key] !== undefined && !/^#[0-9a-f]{6}$/i.test(input[key] as string)) return issue(key, 'color', '#RRGGBB');
-  }
-  if (name === 'edit_paragraphs') for (const [index, raw] of (input.operations as JsonObject[]).entries()) {
+  if (name === 'edit_paragraphs') {
+    const conflicts: InputIssue[] = [];
+    for (const [index, raw] of (input.operations as JsonObject[]).entries()) {
+    const check = (): InputIssue | undefined => {
     const at = `operations[${index}]`;
     if (raw.like !== undefined) {
       if (raw.action === 'set' || raw.action === 'delete') return likeIssue(index, raw.like, 'insertion only',
@@ -629,6 +649,11 @@ export function validateToolInput(name: string, args: unknown): InputIssue | und
       if (raw[key] !== undefined && (raw.action === 'delete' || (key !== 'style' && key !== required)))
         return issue(`${at}.${key}`, 'not allowed for action', raw.action);
     }
+    };
+    const found = check();
+    if (found) conflicts.push(found);
+    }
+    return combine(conflicts);
   }
   return undefined;
 }

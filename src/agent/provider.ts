@@ -461,6 +461,20 @@ function createUnwrappedProvider(api: HwpHandsApiV1, options: AgentProviderOptio
     const { state, epoch } = await open(args.path, ctx?.caller);
     if ((args.mode === undefined || args.mode === 'blocks') && args.target !== undefined) throw new ToolError('INVALID_ARGUMENT', L({ ko: 'blocks 모드는 target을 받지 않는다. 처음부터 cursor로 이어 읽거나 find_text로 위치를 찾아라.', en: "blocks mode does not accept target. Read from the beginning with cursor, or locate text with find_text." }), true, epoch, inputAt('target'));
     if (args.layoutSummary === true && (args.mode !== 'layout' || args.target !== undefined)) throw new ToolError('INVALID_ARGUMENT', L({ ko: 'layoutSummary는 target 없는 layout 모드에서만 사용한다.', en: "layoutSummary is only available in layout mode without target." }), true, epoch, inputAt('layoutSummary'));
+    const mode = typeof args.mode === 'string' ? args.mode : 'blocks';
+    const used: Record<string, string[]> = {
+      blocks: ['cursor', 'limit'], outline: [], formatting: ['target', 'runOffset'],
+      quality: ['limit', 'placeholders'], notes: ['cursor', 'limit'], styles: ['cursor', 'limit'],
+      sections: ['cursor', 'limit'], table: ['target', 'cursor'],
+      layout: args.layoutSummary === true ? ['layoutSummary', 'cursor', 'limit'] : args.target !== undefined ? ['target'] : [],
+    };
+    const allowed = used[mode] ?? [];
+    for (const key of ['target', 'cursor', 'limit', 'runOffset', 'placeholders', 'layoutSummary']) {
+      const value = args[key];
+      if (allowed.includes(key) || value === undefined || (key === 'runOffset' && value === 0) || (key === 'layoutSummary' && value === false) || (key === 'limit' && value === 40)) continue;
+      throw new ToolError('INVALID_ARGUMENT', LT({ ko: () => `${mode} 모드는 ${key}를 사용하지 않는다. 사용하는 인자: path, mode${allowed.length ? ', ' + allowed.join(', ') : ''}. read_document({path, mode: "${mode}"${allowed.includes('target') ? ', target: 핸들' : ''}}) 형태로 호출한다.`, en: () => `${mode} mode does not use ${key}. Used arguments: path, mode${allowed.length ? ', ' + allowed.join(', ') : ''}. Call read_document({path, mode: "${mode}"${allowed.includes('target') ? ', target: handle' : ''}}).` }), true, epoch, inputAt(key));
+    }
+    if ((mode === 'table' || mode === 'formatting') && args.target === undefined) throw new ToolError('INVALID_ARGUMENT', LT({ ko: () => `${mode} 모드는 target이 필요하다. read_document({path, mode: "${mode}", target: 핸들}) 형태로 호출한다.`, en: () => `${mode} mode requires target. Call read_document({path, mode: "${mode}", target: handle}).` }), true, epoch, inputAt('target'));
     if (args.mode === 'sections') {
       const snapshot = { ...epoch }, offset = resumed(args.cursor, 'sections', snapshot, 'sections');
       const model = await api.query.formatting(snapshot.path, { pages: [] }), tree = await api.query.tree(snapshot.path);
@@ -584,13 +598,14 @@ function createUnwrappedProvider(api: HwpHandsApiV1, options: AgentProviderOptio
       same(snapshot, await api.documents.state(epoch.path));
       const format = model.paragraphs.find(item => item.address.kind === 'body' && addressKey(item.address) === addressKey(paragraph.address as BodyAddress));
       if (!format) throw new ToolError('UNSUPPORTED_TARGET', L({ ko: '이 문단의 서식을 읽을 수 없다.', en: "Cannot read formatting for this paragraph." }), false, epoch, inputAt('target'));
+      if (offset > format.characterRuns.length) throw new ToolError('INVALID_ARGUMENT', LT({ ko: () => `runOffset의 유효 범위는 0..${format.characterRuns.length}이다.`, en: () => `Valid runOffset range is 0..${format.characterRuns.length}.` }), true, epoch, inputAt('runOffset', { allowed: { minimum: 0, maximum: format.characterRuns.length } }));
       const runs = format.characterRuns.slice(offset, offset + 5).map(run => ({ ...run, text: clip(run.text), textTruncated: Array.from(run.text).length > PREVIEW_CHARS }));
       const next = offset + runs.length;
       const result = JSON.parse(JSON.stringify({ target: handle, revision: state.revision, style: format.style, properties: format.properties,
         propertyCoverage: format.propertyCoverage, characterCoverage: format.characterCoverage, missingRanges: format.missingRanges,
         units: { offset: 'Unicode code point', fontSize: 'pt', paragraphLengths: 'px at 96dpi', percentLineSpacing: '%' },
         runs, complete: next >= format.characterRuns.length, ...(next < format.characterRuns.length ? { nextRunOffset: next } : {}) })) as JsonObject;
-      return { content: [{ type: 'text', text: LT({ ko: () => `${header(state)}\n서식(JSON, offset/length는 Unicode code point):\n${JSON.stringify(result)}`, en: () => `${header(state)}\nFormatting (JSON; offset/length in Unicode code points):\n${JSON.stringify(result)}` }) }], structuredContent: result,
+      return { content: [{ type: 'text', text: LT({ ko: () => `${header(state)}\n서식(JSON, offset/length는 Unicode code point):\n${JSON.stringify(result)}${offset > 0 && offset === format.characterRuns.length ? '\n더 읽을 서식 구간이 없다.' : ''}`, en: () => `${header(state)}\nFormatting (JSON; offset/length in Unicode code points):\n${JSON.stringify(result)}${offset > 0 && offset === format.characterRuns.length ? '\nThere are no more formatting runs to read.' : ''}` }) }], structuredContent: result,
         _meta: { ...resource(snapshot), ...observed(ctx, snapshot, format.characterRuns.slice(offset, offset + 5).map(run => ({ handle,
           key: runKey(paragraph.address as BodyAddress, run), text: runText(run) }))) } };
     }
@@ -709,7 +724,12 @@ function createUnwrappedProvider(api: HwpHandsApiV1, options: AgentProviderOptio
     }
     if (args.mode === 'outline') {
       const outline = await api.query.outline(epoch.path);
-      return { content: [{ type: 'text', text: LT({ ko: () => `${header(state)}\n개요(JSON):\n${JSON.stringify(outline)}`, en: () => `${header(state)}\nOutline (JSON):\n${JSON.stringify(outline)}` }) }], _meta: resource(epoch) };
+      const count = (outline as { nodeCount?: unknown } | null)?.nodeCount;
+      const total = typeof count === 'number' && Number.isInteger(count) && count >= 0 ? count : undefined;
+      return { content: [{ type: 'text', text: LT({
+        ko: () => `${header(state)}\n${total === undefined ? '' : `문서 outline 항목 총 ${total}개\n`}개요(JSON):\n${JSON.stringify(outline)}`,
+        en: () => `${header(state)}\n${total === undefined ? '' : `Document outline: ${total} items total\n`}Outline (JSON):\n${JSON.stringify(outline)}`,
+      }) }], _meta: resource(epoch) };
     }
     // Freeze the revision while asynchronous body queries run.
     const snapshot = { ...epoch };
@@ -943,7 +963,9 @@ function createUnwrappedProvider(api: HwpHandsApiV1, options: AgentProviderOptio
           if (epochs.get(state.path) !== epoch) throw new ToolError('CURSOR_STALE', 'Document changed.', true);
           epoch.paragraphIndex = index;
           const cursor = next === null ? null : remember({ kind: name, epoch: epoch.id, binding, position: next });
-          return withWorkingCopySource({ content: [{ type: 'text', text: L({ ko: '문단 열거 완료', en: 'Paragraphs listed' }) }],
+          return withWorkingCopySource({ content: [{ type: 'text', text: (paragraphs as Array<{ address?: { rowNumber?: number } }>).some(item => item.address?.rowNumber !== undefined)
+            ? L({ ko: '문단 열거 완료. address의 row·col은 0 기반이고 rowNumber·colNumber는 1 기반이다.', en: 'Paragraphs listed. Address row and col are zero based; rowNumber and colNumber are one based.' })
+            : L({ ko: '문단 열거 완료', en: 'Paragraphs listed' }) }],
             structuredContent: { path: state.path, revision: state.revision, paragraphs, cursor }, _meta: resource(epoch) });
         }
         if (name === 'inspect_table_cells') {

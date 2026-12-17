@@ -25,6 +25,12 @@ import { computeRewrite, type RewriteComputeRequest, type RewriteComputeResult }
  */
 type JsonObject = { [key: string]: Json };
 export interface ToolResult { content: Array<{ type: 'text'; text: string }>; structuredContent?: JsonObject; isError?: boolean; _meta?: JsonObject }
+export function truncationNotice(changed: number, limit: number, pages: number): string {
+  return LT({
+    ko: () => `${changed > limit ? ` 바뀐 곳 ${changed}개 중 앞 ${limit}개를 changed에 실었다.` : ''}${pages > 50 ? ` 바뀐 쪽 ${pages}개 중 앞 50개를 changedPages에 실었다.` : ''}`,
+    en: () => `${changed > limit ? ` changed lists the first ${limit} of ${changed} changes.` : ''}${pages > 50 ? ` changedPages lists the first 50 of ${pages} changed pages.` : ''}`,
+  });
+}
 export interface EditBridge {
   pictures?: {configDir():string; read(path:string,max:number):Promise<Uint8Array>};
   /** DocumentManager.transactionFromAi: records the AI actor so unapproved AI changes are never autosaved. */
@@ -189,7 +195,11 @@ export class AgentEdits {
   }
 
   async call(name: string, args: JsonObject, ctx: EditContext): Promise<ToolResult> {
-    const result = await this.callInternal(name, args, ctx);
+    let result = await this.callInternal(name, args, ctx);
+    const sessionEdit = result._meta?.['dev.agentinterop/sessionEdit'] as JsonObject | undefined;
+    if (!result.isError && args.preview !== true && sessionEdit?.applied === 'yes' && typeof sessionEdit.revisionAfter === 'number' && typeof sessionEdit.revisionBefore === 'number' && sessionEdit.revisionAfter > sessionEdit.revisionBefore && name !== 'rewrite_paragraphs') {
+      result = { ...result, content: [...result.content, { type: 'text', text: L({ ko: '작업본만 바뀌었고 파일은 아직 저장하지 않았다.', en: 'Only the working copy changed; the file has not been saved yet.' }) }] };
+    }
     if (name !== 'apply_draft') return result;
     const valid = !validateToolInput(name, args), selected = valid ? [...args.accept as number[]].sort((a, b) => a - b) : [];
     const edit = result._meta?.['dev.agentinterop/sessionEdit'] as JsonObject | undefined;
@@ -252,7 +262,7 @@ export class AgentEdits {
     } catch (error) {
       if (error instanceof PreviewReady) {
         const result = error.result;
-        return { content: [{ type: 'text', text: LT({ ko: () => `실제 엔진 미리보기 통과. 작업본을 복원했고 적용·저장은 하지 않았다. 예상 변경: ${error.summary ?? error.commands.slice(0, 20).join(', ')}. 실적용에는 현재 문서의 대상·관측·선택을 다시 검증한다.`, en: () => `Real-engine preview passed. The working copy was restored; nothing was applied or saved. Projected changes: ${error.summary ?? error.commands.slice(0, 20).join(', ')}. Applying requires revalidating the current document target, observations, and selection.` }) }],
+        return { content: [{ type: 'text', text: LT({ ko: () => `실제 엔진 미리보기 통과. 작업본을 복원했고 적용·저장은 하지 않았다. 예상 변경: ${error.summary ?? error.commands.slice(0, 20).join(', ')}. 실적용에는 현재 문서의 대상·관측·선택을 다시 검증한다.`, en: () => `Real-engine preview passed. The working copy was restored; nothing was applied or saved. Projected changes: ${error.summary ?? error.commands.slice(0, 20).join(', ')}. Applying requires revalidating the current document target, observations, and selection.` }) + truncationNotice(error.rewriteDetails ? 0 : error.changed.length, 10, result.changedPages.length) }],
           structuredContent: { ok: true, preview: true, executable: true, changed: error.rewriteDetails ? error.changed : error.changed.slice(0, 10), operations: error.rewriteDetails ? error.commands : error.commands.slice(0, 20), operationCount: error.commands.length, ...(error.expectedTextLeadingSpaceAdjusted ? { expectedTextLeadingSpaceAdjusted: error.expectedTextLeadingSpaceAdjusted } : {}), ...(error.rewriteDetails ?? {}),
             truncated: error.rewriteDetails ? false : error.changed.length > 10 || error.commands.length > 20, ...(error.summary ? { summary: error.summary } : {}),
             changedPages: result.changedPages.slice(0, 50).map(page => page + 1), pageCountBefore: result.pageCountBefore, pageCountAfter: result.pageCountAfter,
@@ -490,7 +500,7 @@ export class AgentEdits {
     const pages = applied.changedPages.map(page => page + 1);
     const observed = this.observations.record(ctx.caller, epoch, edits.map(edit => ({ handle: edit.handle, address: edit.paragraph.address, text: edit.after, full: Array.from(edit.after).length <= PREVIEW_CHARS })));
     return {
-      content: [{ type: 'text', text: LT({ ko: () => `${changed.map(item => item.handle).slice(0, 10).join(', ')}${changed.length > 10 ? ' 등' : ''}에서 ${done}곳 바꿈.${pages.length ? ` ${pages[0]}쪽부터 다시 그림.` : ''}`, en: () => `Replaced ${done} matches in ${changed.map(item => item.handle).slice(0, 10).join(', ')}${changed.length > 10 ? ' and others' : ''}.${pages.length ? ` Redrawing from page ${pages[0]}.` : ''}` }) }],
+      content: [{ type: 'text', text: LT({ ko: () => `${changed.map(item => item.handle).slice(0, 10).join(', ')}${changed.length > 10 ? ' 등' : ''}에서 ${done}곳 바꿈.${pages.length ? ` ${pages[0]}쪽부터 다시 그림.` : ''}`, en: () => `Replaced ${done} matches in ${changed.map(item => item.handle).slice(0, 10).join(', ')}${changed.length > 10 ? ' and others' : ''}.${pages.length ? ` Redrawing from page ${pages[0]}.` : ''}` }) + truncationNotice(changed.length, 20, pages.length) }],
       structuredContent: { ok: true, replaced: done, changed: changed.slice(0, 20), changedPages: pages.slice(0, 50), undoAvailable: applied.canUndo },
       _meta: { ...receipt('yes', { revisionAfter: applied.revision, undo: { available: applied.canUndo, revision: applied.revision }, changedHandles: changed.map(item => item.handle).slice(0, 1000), changedPages: pages.slice(0, 5000), operationId: operation }),
         'dev.agentinterop/resource': { path: epoch.path, sessionId: epoch.sessionId, documentEpoch: epoch.id, revision: applied.revision },
@@ -778,7 +788,7 @@ export class AgentEdits {
     }
     const pages = applied.changedPages.map(page => page + 1);
     return {
-      content: [{ type: 'text', text: LT({ ko: () => `문단 ${sets.length}개 고침, ${inserted}개 넣음, ${deleted}개 지움.${styled.length ? ` ${styled.length}개에 스타일 지정.` : ''}${structural.length ? continuation ? ' 핸들이 바뀌었다. 아래 새 핸들로 바로 이어서 편집할 수 있다. 다른 곳을 편집할 때만 다시 읽는다.' : ' 문단 번호가 바뀌었으니 계속 편집하려면 문서를 다시 읽어라.' : ''}${continuation ? this.nextLines(continuation.handles) : ''}`, en: () => `Changed ${sets.length} paragraphs, inserted ${inserted}, deleted ${deleted}.${styled.length ? ` Styled ${styled.length}.` : ''}${structural.length ? continuation ? ' Handles changed. Continue immediately with the new handles below; reread only to edit elsewhere.' : ' Paragraph numbers changed; reread the document before further editing.' : ''}${continuation ? this.nextLines(continuation.handles) : ''}` }) }],
+      content: [{ type: 'text', text: LT({ ko: () => `문단 ${sets.length}개 고침, ${inserted}개 넣음, ${deleted}개 지움.${styled.length ? ` ${styled.length}개에 스타일 지정.` : ''}${structural.length ? continuation ? ' 핸들이 바뀌었다. 아래 새 핸들로 바로 이어서 편집할 수 있다. 다른 곳을 편집할 때만 다시 읽는다.' : ' 문단 번호가 바뀌었으니 계속 편집하려면 문서를 다시 읽어라.' : ''}${continuation ? this.nextLines(continuation.handles) : ''}`, en: () => `Changed ${sets.length} paragraphs, inserted ${inserted}, deleted ${deleted}.${styled.length ? ` Styled ${styled.length}.` : ''}${structural.length ? continuation ? ' Handles changed. Continue immediately with the new handles below; reread only to edit elsewhere.' : ' Paragraph numbers changed; reread the document before further editing.' : ''}${continuation ? this.nextLines(continuation.handles) : ''}` }) + truncationNotice(changed.length, 20, pages.length) }],
       structuredContent: { ok: true, expectedTextLeadingSpaceAdjusted, changed: changed.slice(0, 20), inserted, deleted, changedPages: pages.slice(0, 50), undoAvailable: applied.canUndo, ...(structural.length ? { handlesExpired: true } : {}), ...(continuation ? { next: { handles: continuation.handles } } : {}) },
       _meta: { ...receipt('yes', { revisionAfter: applied.revision, undo: { available: applied.canUndo, revision: applied.revision }, changedHandles: changed.map(item => item.handle), changedPages: pages.slice(0, 5000), operationId: operation }),
         'dev.agentinterop/changePreview': changed.slice(0, 50), ...observed },
@@ -931,7 +941,7 @@ export class AgentEdits {
     if (moves.length) this.env.expire(epoch.path);
     else { this.env.advance(epoch, applied.revision); this.observations.advance(epoch, state.revision, applied.revision); observed = this.observations.record(ctx.caller, epoch, aligned.flatMap(pair => pair.source === undefined ? [] : [{ handle: inputs[pair.source].handle, address: source[pair.source].address, text: final[pair.outputStart], full: Array.from(final[pair.outputStart]).length <= PREVIEW_CHARS }])); }
     const pages = applied.changedPages.map(page => page + 1);
-    return { content: [{ type: 'text', text: L({ ko: '문단 재작성을 작업본에 적용했다. 저장은 별도이며 한 번에 되돌릴 수 있다.', en: "Applied paragraph rewriting to the working copy. Saving is separate; it can be undone in one step." }) }],
+    return { content: [{ type: 'text', text: L({ ko: '문단 재작성을 작업본에 적용했다. 저장은 별도이며 한 번에 되돌릴 수 있다.', en: "Applied paragraph rewriting to the working copy. Saving is separate; it can be undone in one step." }) + truncationNotice(0, 0, pages.length) }],
       structuredContent: { ok: true, changed: changes, ...details, handlesExpired: !!moves.length, undoAvailable: applied.canUndo, changedPages: pages.slice(0, 50) },
       _meta: { ...receipt('yes', { revisionAfter: applied.revision, undo: { available: applied.canUndo, revision: applied.revision }, changedHandles: changes.map(change => change.handle), changedPages: pages.slice(0, 5000), operationId: operation }), 'dev.agentinterop/changePreview': changes, ...observed } };
   }
@@ -987,7 +997,7 @@ export class AgentEdits {
     // Inserting a body anchor can change offsets. A selected turn must be captured again.
     if (args.action === 'append') guard?.kept(applied.revision);
     this.env.marks?.clear(epoch.path);
-    return { content: [{ type: 'text', text: LT({ ko: () => `${summary}. 계속 편집하려면 문서를 다시 읽어라. 문자 서식의 엄격 보존은 미지원이다.`, en: () => `${summary}. Reread the document before further editing. Strict character formatting preservation is unsupported.` }) }],
+    return { content: [{ type: 'text', text: LT({ ko: () => `${summary}. 계속 편집하려면 문서를 다시 읽어라. 문자 서식의 엄격 보존은 미지원이다.`, en: () => `${summary}. Reread the document before further editing. Strict character formatting preservation is unsupported.` }) + truncationNotice(0, 0, pages.length) }],
       structuredContent: { ok: true, handlesExpired: true, undoAvailable: applied.canUndo, changedPages: pages.slice(0, 50), characterFormatting: 'unsupported' }, _meta: meta };
   }
   private note(path: string, applied: State, tool: string, summary: string): void {
@@ -1036,7 +1046,7 @@ export class AgentEdits {
     await this.unchanged(state, epoch, fail);
     const { applied, pages, meta } = await this.commit('edit_styles', ctx, state, epoch, receipt, operation, [command], [], { structural: true, summary: label });
     this.env.marks?.clear(epoch.path);
-    return { content: [{ type: 'text', text: LT({ ko: () => `${label}. 적용하거나 계속 편집하려면 다시 조회하라.`, en: () => `${label}. Query again before applying or continuing to edit.` }) }],
+    return { content: [{ type: 'text', text: LT({ ko: () => `${label}. 적용하거나 계속 편집하려면 다시 조회하라.`, en: () => `${label}. Query again before applying or continuing to edit.` }) + truncationNotice(0, 0, pages.length) }],
       structuredContent: { ok: true, handlesExpired: true, undoAvailable: applied.canUndo, changedPages: pages.slice(0, 50) }, _meta: meta };
   }
   private async section(args: JsonObject, ctx: CallerContext, state: State, epoch: EditEpoch, receipt: Receipter, guard?: SelectionGuard): Promise<ToolResult> {
@@ -1071,7 +1081,7 @@ export class AgentEdits {
     await this.unchanged(state, epoch, fail);
     const { applied, pages, meta } = await this.commit('update_section', ctx, state, epoch, receipt, operation, [command], [], { structural: true, summary: LT({ ko: () => `${handle} 구역 설정 변경`, en: () => `Change ${handle} section settings` }) });
     guard?.kept(applied.revision); this.env.marks?.clear(epoch.path);
-    return { content: [{ type: 'text', text: LT({ ko: () => `${handle} 구역 설정을 변경했다. 계속 편집하려면 다시 읽어라.`, en: () => `Changed ${handle} section settings. Reread before continuing to edit.` }) }],
+    return { content: [{ type: 'text', text: LT({ ko: () => `${handle} 구역 설정을 변경했다. 계속 편집하려면 다시 읽어라.`, en: () => `Changed ${handle} section settings. Reread before continuing to edit.` }) + truncationNotice(0, 0, pages.length) }],
       structuredContent: { ok: true, handlesExpired: true, undoAvailable: applied.canUndo, changedPages: pages.slice(0, 50) }, _meta: meta };
   }
   private async unchanged(state: State, epoch: EditEpoch, fail: Fail): Promise<void> {
@@ -1179,7 +1189,7 @@ export class AgentEdits {
       { summary: LT({ ko: () => `누름틀 ${edits.length}개 채움`, en: () => `Filled ${edits.length} input fields` }), observed: edits.map(item => ({ handle: item.handle, key: item.key, text: item.value })),
         marks: edits.flatMap(item => fieldOf(item).address ? [{ address: fieldOf(item).address! }] : []) });
     guard?.kept(applied.revision);
-    return { content: [{ type: 'text', text: LT({ ko: () => `누름틀 ${edits.length}개 채움: ${edits.map(item => fieldOf(item).name).slice(0, 10).join(', ')}${edits.length > 10 ? ' 등' : ''}.`, en: () => `Filled ${edits.length} input fields: ${edits.map(item => fieldOf(item).name).slice(0, 10).join(', ')}${edits.length > 10 ? ' and others' : ''}.` }) }],
+    return { content: [{ type: 'text', text: LT({ ko: () => `누름틀 ${edits.length}개 채움: ${edits.map(item => fieldOf(item).name).slice(0, 10).join(', ')}${edits.length > 10 ? ' 등' : ''}.`, en: () => `Filled ${edits.length} input fields: ${edits.map(item => fieldOf(item).name).slice(0, 10).join(', ')}${edits.length > 10 ? ' and others' : ''}.` }) + truncationNotice(changed.length, 20, pages.length) }],
       structuredContent: { ok: true, changed: changed.slice(0, 20), filled: edits.length, changedPages: pages.slice(0, 50), undoAvailable: applied.canUndo }, _meta: meta };
   }
 
@@ -1239,7 +1249,7 @@ export class AgentEdits {
       ...(caption !== undefined ? [[addressKey({ kind: 'body', section, paragraph: at + 2 }), 'after'] as [string, NextRole]] : []),
     ]);
     const continuation = await this.nextHandles(ctx, epoch.path, applied, selected);
-    return { content: [{ type: 'text', text: LT({ ko: () => `${after} ${before ? '앞' : '뒤'}에 ${cells.length}행×${width}열 표를 넣었다.${continuation ? ' 핸들이 바뀌었다. 아래 새 핸들로 바로 이어서 편집할 수 있다. 다른 곳을 편집할 때만 다시 읽는다.' + this.nextLines(continuation.handles) : ' 핸들이 바뀌었으니 계속 편집하려면 문서를 다시 읽어라.'}`, en: () => `Inserted a ${cells.length}-row × ${width}-column table ${before ? 'before' : 'after'} ${after}.${continuation ? ' Handles changed. Continue immediately with the new handles below; reread only to edit elsewhere.' + this.nextLines(continuation.handles) : ' Handles changed; reread before continuing to edit.'}` }) }],
+    return { content: [{ type: 'text', text: LT({ ko: () => `${after} ${before ? '앞' : '뒤'}에 ${cells.length}행×${width}열 표를 넣었다.${continuation ? ' 핸들이 바뀌었다. 아래 새 핸들로 바로 이어서 편집할 수 있다. 다른 곳을 편집할 때만 다시 읽는다.' + this.nextLines(continuation.handles) : ' 핸들이 바뀌었으니 계속 편집하려면 문서를 다시 읽어라.'}`, en: () => `Inserted a ${cells.length}-row × ${width}-column table ${before ? 'before' : 'after'} ${after}.${continuation ? ' Handles changed. Continue immediately with the new handles below; reread only to edit elsewhere.' + this.nextLines(continuation.handles) : ' Handles changed; reread before continuing to edit.'}` }) + truncationNotice(0, 0, pages.length) }],
       structuredContent: { ok: true, changed, rows: cells.length, cols: width, changedPages: pages.slice(0, 50), undoAvailable: applied.canUndo, handlesExpired: true, ...(continuation ? { next: { handles: continuation.handles } } : {}) }, _meta: { ...meta, ...continuation?.observed } };
   }
 
@@ -1361,7 +1371,7 @@ export class AgentEdits {
       const { applied, pages, meta } = await this.commit('update_table', ctx, state, epoch, receipt, operation, commands, changed,
         { structural: true, summary: LT({ ko: () => `체크 상자 ${unchecked.length}개 선택`, en: () => `Select ${unchecked.length} checkboxes` }), marks: unchecked.map(item => ({ address: item.box.paragraph.address })) });
       guard?.kept(applied.revision);
-      return { content: [{ type: 'text', text: LT({ ko: () => `체크 상자 ${unchecked.length}개를 선택했다. 다시 읽어라.`, en: () => `Selected ${unchecked.length} checkboxes. Reread.` }) }],
+      return { content: [{ type: 'text', text: LT({ ko: () => `체크 상자 ${unchecked.length}개를 선택했다. 다시 읽어라.`, en: () => `Selected ${unchecked.length} checkboxes. Reread.` }) + truncationNotice(0, 0, pages.length) }],
         structuredContent: { ok: true, changed, changedPages: pages.slice(0, 50), undoAvailable: applied.canUndo, handlesExpired: true }, _meta: meta };
     }
 
@@ -1408,7 +1418,7 @@ export class AgentEdits {
       const { applied, pages, meta } = await this.commit('update_table', ctx, state, epoch, receipt, operation, [command], changed,
         { structural: true, summary, marks: [{ address: { section: origin.section, paragraph: origin.paragraph }, ...(args.deleteTable ? {} : { table: origin.control }) }] });
       guard?.kept(applied.revision);
-      return { content: [{ type: 'text', text: LT({ ko: () => `${summary}. 핸들이 바뀌었으니 문서를 다시 읽어야 한다.`, en: () => `${summary}. Handles changed; reread the document.` }) }],
+      return { content: [{ type: 'text', text: LT({ ko: () => `${summary}. 핸들이 바뀌었으니 문서를 다시 읽어야 한다.`, en: () => `${summary}. Handles changed; reread the document.` }) + truncationNotice(0, 0, pages.length) }],
         structuredContent: { ok: true, changed, changedPages: pages.slice(0, 50), undoAvailable: applied.canUndo, handlesExpired: true }, _meta: meta };
     }
 
@@ -1437,7 +1447,7 @@ export class AgentEdits {
       const { applied, pages, meta } = await this.commit('update_table', ctx, state, epoch, receipt, operation, commands, changed,
         { summary: LT({ ko: () => `표 칸 ${changes.length}개 배경 바꿈`, en: () => `Change backgrounds of ${changes.length} table cells` }), marks: changes.flatMap(item => item.cell.paragraphs.map(paragraph => ({ address: paragraph.address }))) });
       guard?.kept(applied.revision);
-      return { content: [{ type: 'text', text: LT({ ko: () => `표 칸 ${changes.length}개 배경을 바꿨다.`, en: () => `Changed backgrounds of ${changes.length} table cells.` }) }],
+      return { content: [{ type: 'text', text: LT({ ko: () => `표 칸 ${changes.length}개 배경을 바꿨다.`, en: () => `Changed backgrounds of ${changes.length} table cells.` }) + truncationNotice(changed.length, 20, pages.length) }],
         structuredContent: { ok: true, changed: changed.slice(0, 20), changedPages: pages.slice(0, 50), undoAvailable: applied.canUndo }, _meta: meta };
     }
 
@@ -1465,7 +1475,7 @@ export class AgentEdits {
       const { applied, pages, meta } = await this.commit('update_table', ctx, state, epoch, receipt, operation, commands, changed,
         { structural: true, summary: remove ? LT({ ko: () => `표 ${row}행 지움`, en: () => `Delete table row ${row}` }) : LT({ ko: () => `표 ${row}행 아래에 행 ${count}개 넣음`, en: () => `Insert ${count} rows below table row ${row}` }), marks: [{ address: { section: origin.section, paragraph: origin.paragraph }, table: origin.control }] });
       guard?.kept(applied.revision);
-      return { content: [{ type: 'text', text: LT({ ko: () => `${remove ? `${row}행을 지웠다` : `${row}행 아래에 ${added}을 넣었다`}. 핸들이 바뀌었으니 계속 편집하려면 문서를 다시 읽어라.`, en: () => `${remove ? `Deleted row ${row}` : `Inserted ${added} below row ${row}`}. Handles changed; reread before continuing to edit.` }) }],
+      return { content: [{ type: 'text', text: LT({ ko: () => `${remove ? `${row}행을 지웠다` : `${row}행 아래에 ${added}을 넣었다`}. 핸들이 바뀌었으니 계속 편집하려면 문서를 다시 읽어라.`, en: () => `${remove ? `Deleted row ${row}` : `Inserted ${added} below row ${row}`}. Handles changed; reread before continuing to edit.` }) + truncationNotice(changed.length, 20, pages.length) }],
         structuredContent: { ok: true, changed: changed.slice(0, 20), rows: table.rows + (remove ? -1 : count), changedPages: pages.slice(0, 50), undoAvailable: applied.canUndo, handlesExpired: true }, _meta: meta };
     }
 
@@ -1533,7 +1543,7 @@ export class AgentEdits {
       edits.map(item => ({ type: 'replaceParagraph', target: target(item.cell.paragraphs[0].address), text: item.text, expectedText: item.cell.paragraphs[0].text, preserveFormatting: true, normalizeFormAnswer: true })), changed,
       { marks: edits.map(item => ({ address: item.cell.paragraphs[0].address })), summary: LT({ ko: () => `표 칸 ${edits.length}개 고침`, en: () => `Changed ${edits.length} table cells` }), observed: edits.map(item => ({ handle: `${cellHandle(item.cell)}.p1`, address: item.cell.paragraphs[0].address, text: item.text, full: Array.from(item.text).length <= PREVIEW_CHARS })) });
     guard?.rewritten(edits.map(item => ({ paragraph: item.cell.paragraphs[0], after: item.text })), applied.revision);
-    return { content: [{ type: 'text', text: LT({ ko: () => `표 칸 ${edits.length}개 고침: ${changed.map(item => item.handle).slice(0, 10).join(', ')}${changed.length > 10 ? ' 등' : ''}.`, en: () => `Changed ${edits.length} table cells: ${changed.map(item => item.handle).slice(0, 10).join(', ')}${changed.length > 10 ? ' and others' : ''}.` }) }],
+    return { content: [{ type: 'text', text: LT({ ko: () => `표 칸 ${edits.length}개 고침: ${changed.map(item => item.handle).slice(0, 10).join(', ')}${changed.length > 10 ? ' 등' : ''}.`, en: () => `Changed ${edits.length} table cells: ${changed.map(item => item.handle).slice(0, 10).join(', ')}${changed.length > 10 ? ' and others' : ''}.` }) + truncationNotice(changed.length, 20, pages.length) }],
       structuredContent: { ok: true, changed: changed.slice(0, 20), changedPages: pages.slice(0, 50), undoAvailable: applied.canUndo }, _meta: meta };
   }
 
@@ -1615,7 +1625,7 @@ export class AgentEdits {
       const changed = [{ handle, before: clip(found.text), after: LT({ ko: () => `[조건부 서식 ${labels.join(', ')}] ${clip(found.text)}`, en: () => `[Conditional formatting ${labels.join(', ')}] ${clip(found.text)}` }) }];
       const { applied, pages, meta } = await this.commit('format_text', ctx, state, epoch, receipt, operation, commands, changed, { summary: LT({ ko: () => `${handle} 조건부 서식`, en: () => `${handle} conditional formatting` }), marks: [{ address: found.address }] });
       guard?.kept(applied.revision);
-      return { content: [{ type: 'text', text: LT({ ko: () => `${handle}의 관측한 ${runs.length}개 구간에 서식을 적용했다.`, en: () => `Applied formatting to ${runs.length} observed runs in ${handle}.` }) }],
+      return { content: [{ type: 'text', text: LT({ ko: () => `${handle}의 관측한 ${runs.length}개 구간에 서식을 적용했다.`, en: () => `Applied formatting to ${runs.length} observed runs in ${handle}.` }) + truncationNotice(0, 0, pages.length) }],
         structuredContent: { ok: true, changed, matchedRuns: runs.length, ranges: runs.map(run => ({ offset: run.offset, length: run.length })), undoAvailable: applied.canUndo, changedPages: pages.slice(0, 50) }, _meta: meta };
     }
     let start = 0, end = source.length;
@@ -1642,7 +1652,7 @@ export class AgentEdits {
     const changed = [{ handle, before: piece, after: LT({ ko: () => `[서식 ${labels.join(', ')}] ${piece}`, en: () => `[Formatting ${labels.join(', ')}] ${piece}` }) }];
     const { applied, pages, meta } = await this.commit('format_text', ctx, state, epoch, receipt, operation, commands, changed, { summary: LT({ ko: () => `${handle} 서식 ${labels.join(', ')}`, en: () => `${handle} formatting ${labels.join(', ')}` }), marks: [{ address: found.address }] });
     guard?.kept(applied.revision);
-    return { content: [{ type: 'text', text: LT({ ko: () => `${handle}${find === undefined ? '' : `의 "${clip(find)}"`}에 서식 적용: ${labels.join(', ')}.`, en: () => `Applied formatting to ${handle}${find === undefined ? '' : ` phrase "${clip(find)}"`}: ${labels.join(', ')}.` }) }],
+    return { content: [{ type: 'text', text: LT({ ko: () => `${handle}${find === undefined ? '' : `의 "${clip(find)}"`}에 서식 적용: ${labels.join(', ')}.`, en: () => `Applied formatting to ${handle}${find === undefined ? '' : ` phrase "${clip(find)}"`}: ${labels.join(', ')}.` }) + truncationNotice(0, 0, pages.length) }],
       structuredContent: { ok: true, changed, format: labels, changedPages: pages.slice(0, 50), undoAvailable: applied.canUndo }, _meta: meta };
   }
 
@@ -1664,13 +1674,16 @@ export class AgentEdits {
     const lines = [
       LT({ ko: () => `문서 ${state.path} · ${state.pageCount}쪽${state.dirty ? ' · 저장 안 한 변경 있음' : ''}`, en: () => `Document ${state.path} · ${state.pageCount} pages${state.dirty ? ' · unsaved changes' : ''}` }),
       LT({ ko: () => `저장 보존 검증(${report.targetFormat}, ${report.pages.rendered.map(page => page.page + 1).join('·') || '쪽 없음'}쪽 비교): ${report.passed ? '통과' : '차이 있음'}`, en: () => `Save preservation validation (${report.targetFormat}; compared pages ${report.pages.rendered.map(page => page.page + 1).join('·') || 'none'}): ${report.passed ? 'passed' : 'differences found'}` }),
+      ...(report.differences.length > 10 ? [LT({ ko: () => `차이 ${report.differences.length}개 중 10개 표시.`, en: () => `Differences: 10 of ${report.differences.length} shown.` })] : []),
       ...report.differences.slice(0, 10).map(item => LT({ ko: () => `- 차이: ${clip(item)}`, en: () => `- Difference: ${clip(item)}` })),
       ...(report.error ? [L({ ko: `- 오류: ${clip(report.error.message)}`, en: `- Error: ${clip(report.error.message)}` })] : []),
+      ...(report.warnings.length > 5 ? [LT({ ko: () => `경고 ${report.warnings.length}개 중 5개 표시.`, en: () => `Warnings: 5 of ${report.warnings.length} shown.` })] : []),
       ...report.warnings.slice(0, 5).map(item => LT({ ko: () => `- 경고: ${clip(item)}`, en: () => `- Warning: ${clip(item)}` })),
       capabilities.readOnly ? LT({ ko: () => `편집 불가: ${capabilities.readOnlyReasons.map(clip).join(' / ')}`, en: () => `Editing unavailable: ${capabilities.readOnlyReasons.map(clip).join(' / ')}` }) : L({ ko: '편집 가능', en: "Editing available" }),
       ...capabilities.limitations.map(item => LT({ ko: () => `- 제한: ${item}`, en: () => `- Limitation: ${item}` })),
-      ...(capabilities.ambiguousFieldNames.length ? [LT({ ko: () => `- 이름이 겹쳐 fill_fields로 채울 수 없는 누름틀: ${capabilities.ambiguousFieldNames.slice(0, MAX_NAMES).join(', ')}`, en: () => `- Duplicate-name input fields that fill_fields cannot fill: ${capabilities.ambiguousFieldNames.slice(0, MAX_NAMES).join(', ')}` })] : []),
+      ...(capabilities.ambiguousFieldNames.length ? [LT({ ko: () => `- 이름이 모호한 누름틀: ${capabilities.ambiguousFieldNames.slice(0, MAX_NAMES).join(', ')}. fill_fields의 후보 핸들을 지정해 편집할 수 있다.`, en: () => `- Input fields with ambiguous names: ${capabilities.ambiguousFieldNames.slice(0, MAX_NAMES).join(', ')}. They can be edited with a candidate handle from fill_fields.` })] : []),
       LT({ ko: () => `사람의 저장을 기다리는 AI 편집 ${pending.ai}건${pending.unknown ? `, 주체를 모르는 편집 ${pending.unknown}건` : ''}`, en: () => `${pending.ai} AI edits awaiting a person's save${pending.unknown ? `, ${pending.unknown} edits with unknown actors` : ''}` }),
+      ...(applied.length > 20 ? [LT({ ko: () => `적용 편집 ${applied.length}개 중 최근 20개 표시.`, en: () => `Applied edits: latest 20 of ${applied.length} shown.` })] : []),
       ...applied.slice(-20).map(item => `- ${item.tool}: ${item.summary}`),
       ...(applied.length ? [L({ ko: '(위 목록은 이 도구들이 적용한 편집이다. 사람이 그 뒤 되돌렸을 수 있다.)', en: "(The list above records edits applied by these tools. A person may have undone them afterward.)" })] : []),
     ];
