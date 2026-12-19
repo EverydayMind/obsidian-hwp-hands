@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { HwpHandsApiV1, Json, LayoutControl, PageLayout, Paragraph, State, StoryParagraph, Table } from '../api';
+import { HwpHandsError } from '../api';
 import { L, LT, type Locale } from '../i18n/locale';
 import { renderingEpoch } from '../manager';
 import { addressKey } from './edit';
@@ -10,7 +11,7 @@ import { collect, collectMarkers, type Coverage } from './layoutIndex';
 
 type ObjectJson = Record<string, Json>;
 type Source = Paragraph | StoryParagraph;
-type Scope = {
+export type Scope = {
   state: State; id: string; meta: ObjectJson;
   tables: () => Promise<Table[]>;
   handles: (all: Source[], tables: Table[]) => (p: Paragraph) => string;
@@ -212,6 +213,56 @@ async function* traverse(api: HwpHandsApiV1, scope: Scope, request: Request,
     } };
   }
   if (request.toc) yield* tocItems(api, path, rows, numbers, request.toc, locale);
+}
+
+/** Collect the same traversal used by the tool without its cursor or output budget. */
+export async function collectLayoutFacts(api: HwpHandsApiV1, scope: Scope, locale: Locale,
+  signal?: AbortSignal, onProgress?: (page: number, total: number) => void) {
+  const { path, sessionId, revision, pageCount } = scope.state;
+  const css = renderingEpoch(api, path);
+  const unchecked = { header: 0, footer: 0, footnote: 0, endnote: 0 };
+  const parts = { pages: [] as unknown[], spanningTables: [] as unknown[], unrendered: [] as unknown[], toc: [] as unknown[] };
+  const iterator = traverse(api, scope, { from: 1, to: pageCount, pages: true, check: true, toc: {} }, unchecked, locale);
+  const changed = () => new HwpHandsError('REVISION_CONFLICT', 'The document changed during layout traversal.');
+  let interrupted: HwpHandsError | undefined;
+  const unsubscribe = api.events.on('*', event => {
+    if (event.state.path !== path && event.oldPath !== path) return;
+    if (event.type === 'closed') interrupted ??= new HwpHandsError('NOT_FOUND', 'The document closed during layout traversal.');
+    else if (event.type === 'renamed' || event.type === 'reloaded' ||
+        event.state.sessionId !== sessionId || event.state.revision !== revision) interrupted ??= changed();
+  });
+  const check = () => {
+    signal?.throwIfAborted();
+    if (interrupted) throw interrupted;
+    if (renderingEpoch(api, path) !== css) throw changed();
+  };
+  let lastYield = performance.now();
+  try {
+    for (;;) {
+      check();
+      const { value, done } = await iterator.next();
+      check();
+      if (done) break;
+      if (value.kind === 'progress') {
+        if (value.page !== undefined) onProgress?.(value.page, pageCount);
+      } else if ('item' in value) parts[value.kind].push(value.item);
+      if (performance.now() - lastYield >= 16) {
+        await new Promise<void>(resolve => {
+          if (typeof window === 'undefined') setImmediate(resolve);
+          else window.setTimeout(resolve, 0);
+        });
+        lastYield = performance.now();
+        check();
+      }
+    }
+    const current = await api.documents.state(path);
+    check();
+    if (current.sessionId !== sessionId || current.revision !== revision) throw changed();
+    return { ...parts, unchecked };
+  } finally {
+    unsubscribe();
+    await iterator.return();
+  }
 }
 
 export class LayoutFacts {

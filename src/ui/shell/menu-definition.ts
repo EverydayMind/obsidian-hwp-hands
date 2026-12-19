@@ -96,6 +96,6 @@ export const EDITOR_MENU_DEFINITION: ReadonlyArray<{ label: string; items: MenuD
     separator(), ...commands('table.thousands', 'table.decimal-add', 'table.decimal-remove'),
     separator(), ...commands('table.split-table', 'table.merge-next', 'table.delete', 'table.caption-toggle'),
   ] },
-  { label: L({ ko: '검토', en: "Review" }), items: commands('edit.compare', 'edit.document-history') },
+  { label: L({ ko: '검토', en: "Review" }), items: commands('edit.compare', 'edit.document-history', 'review.layout-check', 'review.template-compare') },
   { label: L({ ko: '도구', en: "Tools" }), items: commands('tool.settings') },
 ];

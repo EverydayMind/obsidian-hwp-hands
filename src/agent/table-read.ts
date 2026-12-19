@@ -1,4 +1,22 @@
-import type { Cell, Table } from '../api';
+import type { Cell, HwpHandsApiV1, State, Table } from '../api';
+
+export async function readRevisionTables<S extends Pick<State, 'path' | 'sessionId' | 'revision'>>(
+  api: HwpHandsApiV1, epoch: S,
+  same: (expected: Pick<State, 'sessionId' | 'revision'>, current: Pick<State, 'sessionId' | 'revision'>) => void,
+  signal?: AbortSignal,
+): Promise<Table[]> {
+  const snapshot = { ...epoch };
+  const tables = await collectRevisionTables(epoch, async offset => {
+    signal?.throwIfAborted();
+    const page = await api.query.structure(epoch.path, { collection: 'tables', offset, limit: 500 });
+    signal?.throwIfAborted();
+    return { state: { ...epoch, ...page.state }, tables: page.collection === 'tables' ? page.items : [],
+      total: page.total, isTablePage: page.collection === 'tables' };
+  }, same);
+  same(snapshot, await api.documents.state(epoch.path));
+  same(snapshot, epoch);
+  return tables;
+}
 
 /** Never mix pages collected across a mutable session revision. */
 export async function collectRevisionTables<S extends { sessionId: string; revision: number }>(

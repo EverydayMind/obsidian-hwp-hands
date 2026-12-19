@@ -1,7 +1,7 @@
 import { LT, L, getLocale } from './i18n/locale';
 import { agentSkillNames, hostSkillSupport } from './agent/agent-skills';
 import './i18n/app-locale';
-import { FileSystemAdapter, Notice, Plugin, PluginSettingTab, Setting, TFile, TFolder, type App, type Command, type Hotkey, type WorkspaceLeaf } from 'obsidian';
+import { FileSystemAdapter, Notice, Plugin, PluginSettingTab, Setting, TFile, TFolder, requireApiVersion, type App, type Command, type Hotkey, type WorkspaceLeaf } from 'obsidian';
 import { rename } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
@@ -38,6 +38,8 @@ import { OffscreenDocumentsModal } from './ui/dialogs/offscreen-documents-modal'
 import { FormatExceptionModal } from './ui/dialogs/format-exception-modal';
 import { normalizeAnnouncedPaths, offscreenStatusText, offscreenUnsavedDocuments, recoveredAiEditsNotice, selectRecoveryNotice, type OffscreenDocument } from './ui/shell/offscreen-documents';
 import { installPluginStyles } from './plugin-styles';
+import { CHECK_VIEW_TYPE, HwpCheckView } from './ui/check-view';
+import { checkCommands, checkError, initialCheckDirection, sameCheckDocument, type CheckBinding, type CheckMode, type CheckMove, type CheckPlace } from './ui/check-model';
 import { DEFAULT_AGENT_TOOL_SETTINGS, setAgentEditing } from './agent/settings'; import { commandDisplayName, newDocumentPath } from './ui/human-input';
 
 interface HwpHandsSettings extends ManagerOptions, InputModeSettings { autoOpenWithEditor: boolean; editorPreviewEnabled: boolean; editorChrome: EditorChrome;
@@ -65,6 +67,7 @@ function engineOperationLabel(method: string): string {
 }
 export default class HwpHandsPlugin extends Plugin { addCommand(command: Command): Command { return super.addCommand({ ...command, name: commandDisplayName(command.name) }); }
   api!: HwpHandsApiV1;
+  private checkRequest = 0;
   manager!: DocumentManager;
   settings: HwpHandsSettings = { ...DEFAULT_PLUGIN_SETTINGS };
   private inputDraftStore!: InputDraftStore;
@@ -165,6 +168,7 @@ export default class HwpHandsPlugin extends Plugin { addCommand(command: Command
     });
     this.registerView(VIEW_TYPE, leaf => new LegacyHwpView(leaf, this));
     this.registerView(EDITOR_VIEW_TYPE, leaf => new HwpHandsView(leaf, this));
+    this.registerView(CHECK_VIEW_TYPE, leaf => new HwpCheckView(leaf, this));
     for (const type of PREVIOUS_VIEW_TYPES) this.registerView(type, leaf => new PreviousHwpView(leaf, this, type));
     this.app.workspace.onLayoutReady(() => { void this.moveLegacyLeaves(); });
     if (this.settings.autoOpenWithEditor) this.registerExtensions(['hwp', 'hwpx'], EDITOR_VIEW_TYPE);
@@ -178,6 +182,13 @@ export default class HwpHandsPlugin extends Plugin { addCommand(command: Command
       menu.addItem(item => item.setTitle(this.isAiPrivate(file.path) ? L({ ko: 'HWP Hands AI 비공개 해제', en: "Remove HWP Hands AI privacy" }) : L({ ko: 'HWP Hands AI 비공개로 설정', en: "Set HWP Hands AI privacy" })).setIcon('shield').onClick(() => {
         void this.setAiPrivate(file.path, !this.isAiPrivate(file.path)).catch(error => this.report(error));
       }));
+      menu.addItem(item => item.setTitle(L(checkCommands.layout)).setIcon('list-checks').onClick(() => void this.openCheck('layout', file)));
+      menu.addItem(item => item.setTitle(L(checkCommands.template)).setIcon('git-compare').onClick(() => this.pickCheckTemplate(file)));
+    }));
+    this.registerEvent(this.app.workspace.on('files-menu', (menu, files) => {
+      if (files.length !== 2 || !files.every((file): file is TFile => file instanceof TFile && /^(hwp|hwpx)$/i.test(file.extension))) return;
+      const [template, copy] = initialCheckDirection(files[0], files[1]);
+      menu.addItem(item => item.setTitle(L(checkCommands.compare)).setIcon('git-compare').onClick(() => void this.openCheck('template', copy, template.path)));
     }));
     this.addCommand({ id: 'new-hwpx', name: L({ ko: '새 HWPX 문서 만들기', en: "Create new HWPX document" }), callback: () => this.createNewDocument() });
     for (const hidden of [true, false]) this.addCommand({ id: hidden ? 'hide-document-from-ai' : 'show-document-to-ai',
@@ -345,6 +356,85 @@ export default class HwpHandsPlugin extends Plugin { addCommand(command: Command
       void this.openInEditor(file).catch(error => this.report(error));
     }).open();
   }
+  chooseCheckTemplate(path: string, choose: (path: string) => void): void {
+    new HwpDocumentPickerModal(this.app, file => choose(file.path), { excludePath: path, recentFirst: true }).open();
+  }
+  pickCheckTemplate(file: TFile): void {
+    const request = ++this.checkRequest;
+    this.chooseCheckTemplate(file.path, template => {
+      if (request === this.checkRequest) void this.openCheck('template', file, template);
+    });
+  }
+  async openCheck(mode: CheckMode, file: TFile, template?: string): Promise<void> {
+    const workspace = this.app.workspace;
+    const request = ++this.checkRequest;
+    const current = () => !this.closingDown && request === this.checkRequest;
+    const path = file.path;
+    try {
+      const leaf = workspace.getLeavesOfType(CHECK_VIEW_TYPE)[0] ?? workspace.getRightLeaf(false);
+      if (!leaf) return;
+      if (leaf.getViewState().type !== CHECK_VIEW_TYPE) await leaf.setViewState({ type: CHECK_VIEW_TYPE, active: false });
+      if (!current()) return;
+      if (requireApiVersion('1.7.2')) {
+        await leaf.loadIfDeferred();
+        if (!current()) return;
+        await workspace.revealLeaf(leaf);
+      } else {
+        workspace.setActiveLeaf(leaf, { focus: true });
+        if (workspace.rightSplit?.collapsed) workspace.rightSplit.expand();
+      }
+      if (current() && leaf.view instanceof HwpCheckView) leaf.view.showCheck({ mode, path: file.path, template });
+    } catch (error) {
+      if (current()) new Notice(checkError(error, getLocale(), [path, template ?? '']));
+    }
+  }
+  checkFileMtime(path: string): number | undefined {
+    const file = this.app.vault.getAbstractFileByPath(path);
+    return file instanceof TFile ? file.stat.mtime : undefined;
+  }
+  hasCheckDocumentView(path: string): boolean {
+    return this.hwpViews().some(view => view.file?.path === path);
+  }
+  private async checkDocumentView(path: string, signal?: AbortSignal): Promise<HwpView | undefined> {
+    signal?.throwIfAborted();
+    if (this.closingDown) return undefined;
+    const file = this.app.vault.getAbstractFileByPath(path);
+    if (!(file instanceof TFile) || !/^(hwp|hwpx)$/i.test(file.extension)) return undefined;
+    let view = this.hwpViews().find(item => item.file?.path === path);
+    const workspace = this.app.workspace;
+    if (view) {
+      if (requireApiVersion('1.7.2')) await workspace.revealLeaf(view.leaf);
+      signal?.throwIfAborted();
+      workspace.setActiveLeaf(view.leaf, { focus: true });
+    } else {
+      // A restored editor may still be deferred and absent from hwpViews().
+      const existing = [EDITOR_VIEW_TYPE, VIEW_TYPE, ...PREVIOUS_VIEW_TYPES].flatMap(type => workspace.getLeavesOfType(type))
+        .find(leaf => leaf.getViewState().state?.file === path);
+      if (requireApiVersion('1.7.2')) {
+        if (existing) {
+          await existing.loadIfDeferred();
+          signal?.throwIfAborted();
+          await workspace.revealLeaf(existing);
+          signal?.throwIfAborted();
+          workspace.setActiveLeaf(existing, { focus: true });
+        } else await this.openInEditor(file);
+      } else await this.openInEditor(file);
+      signal?.throwIfAborted();
+      view = this.hwpViews().find(item => item.file?.path === path);
+    }
+    if (!view || !(await view.waitForCheckDocument(path))) return undefined;
+    signal?.throwIfAborted();
+    return view;
+  }
+  async openCheckDocument(path: string, signal?: AbortSignal) {
+    return (await this.checkDocumentView(path, signal))?.checkDocumentState(path);
+  }
+  async moveToCheckPlace(binding: CheckBinding, place: CheckPlace, signal: AbortSignal): Promise<CheckMove> {
+    const view = await this.checkDocumentView(binding.path, signal);
+    signal.throwIfAborted();
+    if (!view || !sameCheckDocument(binding, view.checkDocumentState(binding.path))) return 'changed';
+    return view.revealCheckPlace({ ...place, sessionId: binding.sessionId, revision: binding.revision }, signal);
+  }
   async openInEditor(file: TFile, target?: HwpLinkTarget): Promise<void> {
     if (!/^(hwp|hwpx)$/i.test(file.extension)) throw new Error(L({ ko: 'HWP 또는 HWPX 파일만 HWP Hands에서 열 수 있습니다.', en: "Only HWP or HWPX files can be opened in HWP Hands." }));
     const leaf = this.app.workspace.getLeaf('tab');
@@ -493,7 +583,9 @@ export default class HwpHandsPlugin extends Plugin { addCommand(command: Command
     const provider = this.agentProvider; this.agentProvider = undefined;
     delete (this as unknown as Record<symbol, unknown>)[AGENT_CAPABILITY_PROVIDER];
     this.app.workspace.trigger(PROVIDERS_CHANGED_EVENT);
-    void Promise.allSettled([...this.hwpViews().map(v => v.flushDraft()), provider?.dispose(), this.agentProviderChanges]).then(() => this.manager?.dispose());
+    const checks = this.app.workspace.getLeavesOfType(CHECK_VIEW_TYPE).map(leaf =>
+      leaf.view instanceof HwpCheckView ? leaf.view.disposeChecks() : undefined);
+    void Promise.allSettled([...checks, ...this.hwpViews().map(v => v.flushDraft()), provider?.dispose(), this.agentProviderChanges]).then(() => this.manager?.dispose());
   }
   private hwpViews(): HwpView[] {
     return [VIEW_TYPE, EDITOR_VIEW_TYPE, ...PREVIOUS_VIEW_TYPES].flatMap(type => this.app.workspace.getLeavesOfType(type))

@@ -5,6 +5,7 @@ import { diskInspectionFor, documentPath } from '../manager';
 import { L, type Locale } from '../i18n/locale';
 import { ToolError } from './editor';
 import { imageHeader } from './imageHeader';
+import type { EnginePort } from '../engine-port';
 
 type Location = { section: number; paragraph: number; control?: number; row?: number; col?: number; rowNumber?: number; colNumber?: number };
 type Item = {
@@ -147,8 +148,28 @@ async function pictures(
   }
   return result.sort((a, b) => order(a.location, b.location));
 }
-type Snapshot = { tree: DocumentTree; images: Awaited<ReturnType<typeof pictures>> };
-function compare(template: Snapshot, copy: Snapshot) {
+export type Snapshot = { tree: DocumentTree; images: Awaited<ReturnType<typeof pictures>> };
+
+export async function readTemplateSnapshot(parse: () => Promise<EnginePort>, signal?: AbortSignal): Promise<Snapshot> {
+  const engine = await parse(), tree = await engine.tree();
+  if (!tree.paragraphs.length) throw new HwpHandsError('VERIFY_FAILED', 'Template has no body paragraphs.');
+  const objects = await engine.objects();
+  const images = await pictures(objects, async o => (await engine.objectResource({
+    kind: 'picture', address: o.address, controlIndex: o.controlIndex,
+  })).bytes, signal);
+  return { tree: { ...tree, objects }, images };
+}
+
+export async function readCopySnapshot(api: HwpHandsApiV1, path: string, revision: number,
+  signal?: AbortSignal): Promise<Snapshot> {
+  const tree = await api.query.tree(path), objects = await api.query.objects(path);
+  const images = await pictures(objects, async o => (await api.query.objectResource(path, {
+    kind: 'picture', address: o.address, controlIndex: o.controlIndex,
+  }, { expectedRevision: revision })).bytes, signal);
+  return { tree: { ...tree, objects }, images };
+}
+
+export function compare(template: Snapshot, copy: Snapshot) {
   const items: Item[] = [];
   const unchecked = new Map<string, number>();
   function skip(kind: string) {
@@ -346,47 +367,13 @@ export class TemplateLeftovers {
       signal?.throwIfAborted();
       const binding = JSON.stringify([path, sessionId, revision, template, sha256]);
       if (saved) return { binding };
-      const engine = await parse(),
-        tree = await engine.tree();
-      if (!tree.paragraphs.length) throw new HwpHandsError('VERIFY_FAILED', 'Template has no body paragraphs.');
-      const objects = await engine.objects();
-      const images = await pictures(
-        objects,
-        async (o) =>
-          (
-            await engine.objectResource({
-              kind: 'picture',
-              address: o.address,
-              controlIndex: o.controlIndex,
-            })
-          ).bytes,
-        signal,
-      );
-      return { binding, snapshot: { tree: { ...tree, objects }, images } };
+      return { binding, snapshot: await readTemplateSnapshot(parse, signal) };
     }).catch(checkMissing);
     if (saved && saved.binding !== result.binding) throw conflict();
     let entry = saved;
     if ('snapshot' in result && result.snapshot) {
       signal?.throwIfAborted();
-      const tree = await this.api.query.tree(path);
-      const objects = await this.api.query.objects(path);
-      const images = await pictures(
-        objects,
-        async (o) =>
-          (
-            await this.api.query.objectResource(
-              path,
-              {
-                kind: 'picture',
-                address: o.address,
-                controlIndex: o.controlIndex,
-              },
-              { expectedRevision: revision },
-            )
-          ).bytes,
-        signal,
-      );
-      const data = compare(result.snapshot, { tree: { ...tree, objects }, images });
+      const data = compare(result.snapshot, await readCopySnapshot(this.api, path, revision, signal));
       entry = { binding: result.binding, data, offsets: [0], expires: Date.now() + 300_000 };
     }
     const after = await this.api.documents.state(path);

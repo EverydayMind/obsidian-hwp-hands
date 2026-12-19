@@ -24,18 +24,21 @@ export abstract class FocusReturnModal extends Modal {
 }
 
 export class HwpDocumentPickerModal extends FuzzySuggestModal<TFile> {
-  constructor(app: App, private readonly onChoose: (file: TFile) => void) {
+  constructor(app: App, private readonly onChoose: (file: TFile) => void,
+    private readonly options: { excludePath?: string; recentFirst?: boolean } = {}) {
     super(app);
     this.setPlaceholder(L({ ko: '문서 이름 또는 볼트 경로 검색', en: "Search document name or Vault path" }));
     this.emptyStateText = L({ ko: '열 수 있는 HWP/HWPX 문서가 없습니다.', en: "No HWP/HWPX documents to open." });
   }
   getItems(): TFile[] {
-    return this.app.vault.getFiles().filter(file => /^(hwp|hwpx)$/i.test(file.extension));
+    const files = this.app.vault.getFiles().filter(file => /^(hwp|hwpx)$/i.test(file.extension) && file.path !== this.options.excludePath);
+    return this.options.recentFirst ? files.sort((a, b) => b.stat.mtime - a.stat.mtime || a.path.localeCompare(b.path)) : files;
   }
   getItemText(file: TFile): string { return file.path; }
   renderSuggestion(match: { item: TFile }, element: HTMLElement): void {
     element.createDiv({ text: match.item.basename });
-    element.createEl('small', { text: match.item.path });
+    if (this.options.recentFirst) element.setAttribute('title', match.item.path);
+    else element.createEl('small', { text: match.item.path });
   }
   onChooseItem(file: TFile): void { this.onChoose(file); }
 }

@@ -18,7 +18,7 @@ import { domainErrorDetails, inputAt } from './error-details';
 import { noteHandle, noteParagraphKey } from './notes';
 import { runKey, runText, styleKey, styleText } from './styles';
 import { sectionKey, sectionView } from './sections';
-import { collectRevisionTables, TableCellIndex, TableRowIndex, tableTextFragments, tableTextPage } from './table-read';
+import { readRevisionTables, TableCellIndex, TableRowIndex, tableTextFragments, tableTextPage } from './table-read';
 import { LayoutFacts } from './layoutFacts';
 import { TemplateLeftovers } from './templateLeftovers';
 import { inspectTableCells } from './inspect-table-cells';
@@ -259,15 +259,7 @@ function createUnwrappedProvider(api: HwpHandsApiV1, options: AgentProviderOptio
   };
   const tablesOf = async (epoch: Epoch): Promise<Table[]> => {
     if (epoch.tables) return epoch.tables;
-    const snapshot = { ...epoch };
-    const tables = await collectRevisionTables(epoch, async offset => {
-      const page = await api.query.structure(epoch.path, { collection: 'tables', offset, limit: 500 });
-      return { state: { ...epoch, ...page.state }, tables: page.collection === 'tables' ? page.items : [],
-        total: page.total, isTablePage: page.collection === 'tables' };
-    }, same);
-    same(snapshot, await api.documents.state(epoch.path));
-    same(snapshot, epoch);
-    return epoch.tables = tables;
+    return epoch.tables = await readRevisionTables(api, epoch, same);
   };
   const tableKey = (table: Table): string => `${table.address.section}|${table.address.paragraph}|${JSON.stringify(table.address.cellPath ?? [])}`;
   type Cell = Table['cells'][number];

@@ -26,6 +26,8 @@ Install **HWP Hands** from Community plugins. For a manual installation, copy `m
 
 Open an HWP or HWPX file. Click on the page to type; edits apply to the document model immediately. Save with the save button or `Ctrl+S`.
 
+Use **Check layout** or **Compare with template…** in the editor’s **Review** menu, the command palette, or the file menu. Select two HWP/HWPX files to compare them and swap the template and copy if needed. Use the checks panel on the right to jump to a result or copy it as Markdown.
+
 Commands (command palette): open an HWP/HWPX document, create a new HWPX document, save the current document, generate the Markdown index, recover unapplied input, cancel the current engine task, and clean up stored backups and temporary files.
 
 Settings: open HWP/HWPX by default (turn off if another plugin should handle these files), show editor tools, input preview, back up the original before saving, generate the search index automatically, maximum document size, keeping a whole document private from AI tools, and two switches for AI agent tools. By default a host plugin such as Verbex gets only the reading tools; turn on **Allow AI agent editing tools** (and **Allow AI agent save tool** to let the host save through its approval step), reload the plugin, then approve HWP Hands again in the host.

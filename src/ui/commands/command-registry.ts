@@ -1,4 +1,5 @@
 import { LT, L, getLocale, type Locale } from '../../i18n/locale';
+import { checkCommands } from '../check-model';
 import { EDITOR_MENU_DEFINITION, HEADER_FOOTER_TEMPLATES, headerFooterCommandId, type MenuDefinitionItem } from '../shell/menu-definition';
 
 export interface EditorCommand {
@@ -38,6 +39,8 @@ export const EDITOR_COMMAND_CATALOG = [
   { id: 'edit.copy', label: L({ ko: '복사', en: "Copy" }), shortcut: 'Mod+C' },
   { id: 'edit.paste', label: L({ ko: '붙이기', en: "Paste" }), shortcut: 'Mod+V' },
   { id: 'edit.compare', label: L({ ko: '변경 비교', en: "Compare changes" }), shortcut: 'Alt+Shift+V' },
+  { id: 'review.layout-check', label: L(checkCommands.layout) },
+  { id: 'review.template-compare', label: L(checkCommands.template) },
   { id: 'edit.document-history', label: L({ ko: '문서 이력 관리', en: "Document history" }) },
   { id: 'edit.recover-input', label: L({ ko: '미적용 입력 복구', en: "Recover unapplied input" }) },
   { id: 'insert.picture-file', label: L({ ko: '그림', en: "Picture" }) },

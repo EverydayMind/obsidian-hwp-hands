@@ -8,6 +8,7 @@ import { EditingPreview, previewFlow, previewLines, previewSegment } from './ui/
 import { previewSpans, sliceSpans, compositionPreview, type ImeCompositionRange } from './ui/editor/preview-spans';
 import { HwpHandsError } from './api';
 import type { BodyAddress, CaretRect, CharacterProperties, DocumentEvent } from './api';
+import { checkCommands, CheckInterruption, type BoundCheckPlace, type CheckMove } from './ui/check-model';
 import { LiveInputCommitScheduler, rebaseTypedInput } from './ui/editor/live-input';
 import { writeClipboardSelection } from './ui/editor/clipboard-write';
 import { formattingUnavailableReason, normalizeSelectionSegments, treeTextParagraphs, selectionContainerKey, selectionParagraphIndex, selectAllTextRange, selectionPlainText, selectionMutationUnavailableReason } from './ui/editor/selection-segments';
@@ -113,6 +114,8 @@ export const VIEW_TYPE = 'hwp-hands-view';
 /** An active page image arriving this soon after typed input waits for two frames (or this long) before it replaces the old one. */
 export class HwpView extends FileView {
   private path = '';
+  private checkReady = false;
+  private fileLoad?: Promise<void>;
   private releaseViewLease?: () => Promise<void>;
   private autosaveInput?: AutosaveViewHandle;
   private autosaveInputState?: string;
@@ -504,7 +507,12 @@ export class HwpView extends FileView {
     void this.runEditorCommand(id);
     return true;
   }
-  async onLoadFile(file: TFile): Promise<void> {
+  onLoadFile(file: TFile): Promise<void> {
+    this.checkReady = false;
+    return this.fileLoad = this.loadDocumentFile(file);
+  }
+  // Not `loadFile`: that name is FileView's own loader, which sets `this.file` before calling onLoadFile.
+  private async loadDocumentFile(file: TFile): Promise<void> {
     await this.tasks.wait();
     const previousPath = this.path && this.path !== file.path ? this.path : '';
     if (previousPath) { await this.flushDraft(); await this.flushAutosaveOnLeave(); await this.draftAutosave.detach(); }
@@ -529,6 +537,7 @@ export class HwpView extends FileView {
       this.attachAutosaveInput(lease.state.sessionId);
       await this.refresh();
       await this.restorePendingViewState();
+      if (generation === this.generation && !this.detaching && this.state && this.documentTree) this.checkReady = true;
       if (generation === this.generation && this.plugin.manager.takeRecoveredUnasked(lease.state.sessionId)) this.askToKeepRecovered(file.path, generation);
       const archived = generation === this.generation ? this.plugin.manager.takeArchivedRecovery(lease.state.sessionId) : undefined;
       if (archived) new Notice(LT({
@@ -572,6 +581,54 @@ export class HwpView extends FileView {
     if (!paragraph) throw new Error(L({ ko: '그 위치를 현재 문서에서 찾지 못했습니다.', en: "Position not found in the current document." }));
     const label = Array.from(paragraph.text).slice(0, 30).join('') || L({ ko: '빈 문단', en: "Empty paragraph" });
     await this.jumpToNavigationTarget({ kind: 'paragraph', label, filterText: label, address: paragraph.address, nodePath: paragraph.nodePath }, signal);
+  }
+  checkDocumentState(path: string): State | undefined {
+    return this.checkReady && !this.detaching && this.path === path && this.file?.path === path ? this.state : undefined;
+  }
+  async waitForCheckDocument(path: string): Promise<State | undefined> {
+    await this.fileLoad;
+    return this.checkDocumentState(path);
+  }
+  async revealCheckPlace(target: BoundCheckPlace, signal?: AbortSignal): Promise<CheckMove> {
+    const path = this.path;
+    const current = () => {
+      signal?.throwIfAborted();
+      const state = this.checkDocumentState(path);
+      if (state?.sessionId !== target.sessionId || state.revision !== target.revision) throw new CheckInterruption('stale');
+      return state;
+    };
+    try {
+      const state = current();
+      const live = await this.plugin.api.documents.state(path);
+      current();
+      if (live.path !== path || live.sessionId !== target.sessionId || live.revision !== target.revision) return 'changed';
+      const tree = this.documentTree;
+      const page = target.page !== undefined && target.page >= 1 && target.page <= state.pageCount ? target.page : undefined;
+      const seek = async (address?: BodyAddress, outer = false) => {
+        if (!address || !tree) return false;
+        const paragraph = this.paragraphForAddress(tree, address);
+        if (!paragraph) return false;
+        const label = Array.from(paragraph.text).slice(0, 30).join('');
+        try {
+          await this.jumpToNavigationTarget({ kind: 'paragraph', label, filterText: label, address: paragraph.address,
+            nodePath: paragraph.nodePath }, undefined, { page, current, outer: outer || (!address.cellPath?.length && !paragraph.text.trim()) });
+          return true;
+        } catch (error) {
+          if (error instanceof CheckInterruption && error.reason === 'missing') return false;
+          throw error;
+        }
+      };
+      if (await seek(target.address)) return 'moved';
+      if (await seek(target.fallback, true)) return 'fallback';
+      current();
+      if (page === undefined) return 'missing';
+      await this.navigateToLinkedTarget({ page });
+      current();
+      return target.address || target.fallback ? 'fallback' : 'moved';
+    } catch (error) {
+      if (error instanceof CheckInterruption && error.reason === 'stale') return 'changed';
+      throw error;
+    }
   }
   async onUnloadFile(): Promise<void> {
     this.detaching = true;
@@ -960,8 +1017,10 @@ export class HwpView extends FileView {
     return !!expectedType && layout.controls.some(control => control.type === expectedType
       && control.section === target.address.section && control.paragraph === target.address.paragraph && control.controlIndex === target.controlIndex);
   }
-  private async jumpToNavigationTarget(target: NavigationTarget, signal?: AbortSignal): Promise<void> {
+  private async jumpToNavigationTarget(target: NavigationTarget, signal?: AbortSignal,
+    checkPlace?: { page?: number; current: () => State; outer: boolean }): Promise<void> {
     const check = () => {
+      checkPlace?.current();
       if (signal?.aborted) throw new HwpHandsError('CANCELLED', L({ ko: '위치 이동이 취소되었습니다.', en: "Navigation was cancelled." }));
       if (signal) {
         const input = this.readAutosaveInput();
@@ -978,9 +1037,10 @@ export class HwpView extends FileView {
       throw new Error(L({ ko: '검색 결과가 오래되어 이동하지 않았습니다. 다시 검색하세요.', en: "Search results are stale; navigation was skipped. Search again." }));
     }
     const before = await this.plugin.api.documents.state(context.path); check(); this.assertContext(context);
+    if (checkPlace && (before.sessionId !== checkPlace.current().sessionId || before.revision !== revision)) throw new CheckInterruption('stale');
     if (before.revision !== revision) throw new Error(L({ ko: '문서가 변경되어 이동을 취소했습니다. 다시 시도하세요.', en: "Navigation cancelled because the document changed. Try again." }));
     this.navigationStatus.setText(LT({ ko: () => `“${target.label}” 위치를 찾는 중…`, en: () => `Locating “${target.label}”…` }));
-    const startPage = this.page;
+    const startPage = checkPlace?.page === undefined ? this.page : checkPlace.page - 1;
     let targetPage = -1;
     for (let inspected = 0; inspected < pageCount; inspected++) {
       const page = (startPage + inspected) % pageCount;
@@ -988,11 +1048,15 @@ export class HwpView extends FileView {
       check(); this.assertContext(context);
       const layout = await this.plugin.api.query.layout(context.path, page);
       check(); this.assertContext(context);
-      if (this.layoutContainsTarget(layout, target)) { targetPage = page; break; }
+      if (this.layoutContainsTarget(layout, target) || (checkPlace?.outer && target.address.kind === 'body' &&
+        layout.controls.some(control => control.section === target.address.section &&
+          control.paragraph === target.address.paragraph && !control.cellPath?.length))) { targetPage = page; break; }
     }
     const after = await this.plugin.api.documents.state(context.path); check(); this.assertContext(context);
+    if (checkPlace && (after.sessionId !== checkPlace.current().sessionId || after.revision !== revision)) throw new CheckInterruption('stale');
     if (after.revision !== revision) throw new Error(L({ ko: '이동 중 문서가 변경되어 결과를 취소했습니다. 다시 시도하세요.', en: "The document changed during navigation; results were cancelled. Try again." }));
     if (targetPage < 0) {
+      if (checkPlace) throw new CheckInterruption('missing');
       this.navigationStatus.setText(LT({ ko: () => `${target.label}의 쪽 위치를 찾지 못했습니다.`, en: () => `Could not locate the page for ${target.label}.` }));
       throw new Error(L({ ko: '이 항목의 페이지 위치를 layout에서 찾지 못했습니다.', en: "Could not find this item's page position in layout." }));
     }
@@ -3348,6 +3412,12 @@ export class HwpView extends FileView {
       reason: () => this.selectionMutationReason() ?? (!this.state ? L({ ko: '문서를 먼저 여세요.', en: "Open a document first." }) : this.composing ? L({ ko: '한글 조합을 마친 뒤 붙여넣으세요.', en: "Finish Korean IME composition before pasting." }) : L({ ko: '읽기 전용 상태에서는 붙여넣을 수 없습니다.', en: "Cannot paste in read-only mode." })),
     });
     register('edit.compare', L({ ko: '변경 비교', en: "Compare changes" }), () => this.showDocumentChanges());
+    register('review.layout-check', L(checkCommands.layout), async () => {
+      if (this.file) await this.plugin.openCheck('layout', this.file);
+    }, { available: () => !!this.checkDocumentState(this.path) });
+    register('review.template-compare', L(checkCommands.template), () => {
+      if (this.file) this.plugin.pickCheckTemplate(this.file);
+    }, { available: () => !!this.checkDocumentState(this.path) });
     register('edit.document-history', L({ ko: '문서 이력 관리', en: "Document history" }), () => {}, { available: () => false, reason: () => L({ ko: '이 플러그인은 저장 전 백업과 복구 저널을 사용합니다.', en: "This plugin uses pre-save backups and recovery journals." }) });
     register('edit.recover-input', L({ ko: '미적용 입력 복구', en: "Recover unapplied input" }), () => this.openInputRecovery());
     register('edit.delete', L({ ko: '지우기', en: "Delete" }), () => this.deleteSelectedRange(), {
