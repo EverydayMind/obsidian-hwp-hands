@@ -201,7 +201,6 @@ export function tocEdits(
   edits: ResolvedEdit[],
   refs: Map<string, Paragraph>,
   coverage: Map<Table, Cell[]>,
-  numbered: Set<string>,
 ) {
   const blocks: Hit['blocks'] = [];
   const id = data.id as string;
@@ -209,7 +208,6 @@ export function tocEdits(
     const { p, table, cell } = entry,
       target = addressKey(p.address);
     refs.set(target, p);
-    numbered.add(target);
     edits.push({ id, target, kind: 'replace', start, end: start + shown.length, text });
     blocks.push(
       { p, kind: 'toc_entry', location: entry.location },

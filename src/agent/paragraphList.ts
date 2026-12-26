@@ -11,7 +11,9 @@ import type {
   Target,
 } from '../api';
 import { ToolError } from './editor';
-import { rewriteDiff, rewriteHunks, rewriteShapeRuns, type RewriteShapeRun } from './rewrite-diff';
+import { fitFormats, fitReplacements, ownWords, paragraphFormats, type Replacement } from './keptFormats';
+import type { Unfit } from './formatRefusal';
+import type { ReplacementRanges } from '../replacementRanges';
 
 export type At = {
   section: number;
@@ -21,6 +23,8 @@ export type At = {
 };
 type Anchor = { kind: string; offset: number | null; controlIndex?: number };
 type Entry = { p: Paragraph; root?: Table; cell?: Cell; nth?: number };
+/** `words` have a character format of their own after a rewrite in pieces; those in `unfit` have no place in the new text. */
+type Route = { formatting: 'preserveFormatting'; ranges?: ReplacementRanges; words?: string[] } | { formatting?: undefined; ranges?: undefined; unfit?: Omit<Unfit, 'handle'> & { item?: number } };
 const key = (a: Target) =>
   JSON.stringify([
     a.section,
@@ -85,13 +89,8 @@ function anchors(tree: DocumentTree) {
 function describe(entry: Entry, format: ParagraphFormatting | undefined, objects: Anchor[], protection: string | null) {
   const { p, cell, nth } = entry,
     { cellPath, section, paragraph } = p.address;
-  const runs: RewriteShapeRun[] = [];
-  for (const r of format?.characterRuns ?? []) {
-    const prev = runs.at(-1),
-      id = r.properties.charShapeId ?? -1;
-    if (prev && prev.charShapeId === id && prev.endOffset === r.offset) prev.endOffset += r.length;
-    else runs.push({ startOffset: r.offset, endOffset: r.offset + r.length, charShapeId: id });
-  }
+  const formats = paragraphFormats(p.text, format?.characterRuns ?? []),
+    { runs } = formats;
   const complete =
     !!format &&
     p.length === Array.from(p.text).length &&
@@ -151,36 +150,16 @@ function describe(entry: Entry, format: ParagraphFormatting | undefined, objects
     ' P' +
     (paragraph + 1) +
     (cellPath ?? []).map((s) => ' / ' + [s.controlIndex, s.cellIndex, s.cellParaIndex].join('.')).join('');
-  function route(text: string) {
-    if (blocked) return;
-    const a = Array.from(p.text),
-      b = Array.from(text);
-    let start = 0,
-      end = a.length,
-      to = b.length;
-    while (start < end && start < to && a[start] === b[start]) start++;
-    while (end > start && to > start && a[end - 1] === b[to - 1]) {
-      end--;
-      to--;
-    }
-    const mixed = (from: number, until: number) =>
-      new Set(runs.filter((r) => r.startOffset < until && r.endOffset > from).map((r) => r.charShapeId)).size > 1;
-    if (end === to || to === start || !mixed(start, end)) return 'preserveFormatting';
-    if (diffReason || b.length > 20000) return;
-    try {
-      const edits = rewriteDiff(p.text, text);
-      // A length-changing hunk inherits only its first shape. Never flatten a mixed hunk.
-      if (
-        rewriteHunks(edits).some(
-          (h) => h.inserted && Array.from(h.inserted).length !== h.removed && mixed(h.start, h.start + h.removed),
-        )
-      )
-        return;
-      rewriteShapeRuns(p.text, text, runs, edits);
-      return 'rewriteFormatting';
-    } catch {
-      return;
-    }
+  /** How this paragraph takes a new text, or these replacements that make it, and keeps its character formats. */
+  function route(text: string, replaced?: Replacement[]): Route {
+    if (blocked) return {};
+    const fit = replaced ? fitReplacements(p.text, replaced, formats) : fitFormats(p.text, text, formats);
+    if (fit.why) return { unfit: fit };
+    return {
+      formatting: 'preserveFormatting',
+      ranges: fit.ranges,
+      ...(fit.split ? { words: ownWords(text, { ...formats, runs: fit.runs }) } : {}),
+    };
   }
   return { p, facts, location, route };
 }

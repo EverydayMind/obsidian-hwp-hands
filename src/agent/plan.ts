@@ -13,7 +13,8 @@ import { HwpHandsError } from '../api';
 import type { Json, State, Command, Receipt, Paragraph, Table } from '../api';
 import type { EditEnvironment, EditEpoch, Observations, ToolResult, CallerContext, Fail, Receipter } from './edit';
 import { pictureHits } from './pictureOps';
-import { compile, findHits, prepareTables, tableSetSelection, type Op } from './planCompiler';
+import { compile, findHits, MAX_FORMAT_WORD, MAX_FORMAT_WORDS, prepareTables, tableSetSelection, type Op } from './planCompiler';
+import { ownFormatRefusal } from './formatRefusal';
 import type { SelectionGuard } from './selection';
 
 type Obj = Record<string, Json>;
@@ -87,7 +88,7 @@ function summaryIds(matches: string[]) {
 }
 function summary(
   rows: Page['rows'], emptySelections: ReadonlyMap<string, Op>, cellOnly: ReadonlySet<string>,
-  pairs: ReadonlyMap<string, RightPair>, selfPairs: ReadonlyMap<string, RightPair>,
+  pairs: ReadonlyMap<string, RightPair>, selfPairs: ReadonlyMap<string, RightPair>, unfit: Compiled['unfit'],
 ) {
   const lines = [L({ ko: '편집 계획', en: 'Edit plan' })];
   const empty = emptyTableSummary(rows, emptySelections);
@@ -141,6 +142,16 @@ function summary(
       en: `${n} ambiguous ${n === 1 ? 'operation' : 'operations'} (${ids}) ${n === 1 ? 'matches' : 'match'} more than one place (${id}: ${cands}). To continue with the chosen place, call again without operations, with path, mode resolve, plan_id and choices. In choices, question is the operation id and option is the candidate's option.`,
     }));
   }
+  const unfitted = rowIds.filter((id) => unfit.has(id));
+  if (unfitted.length) {
+    const n = unfitted.length;
+    const ids = summaryIds(unfitted);
+    const { reason, ways } = ownFormatRefusal(unfitted.map((id) => unfit.get(id)!), MAX_FORMAT_WORDS, MAX_FORMAT_WORD);
+    lines.push(L({
+      ko: `unsupported ${n}개(${ids})는 글자 서식을 지키며 고칠 수 없다. ${reason} ${ways} 없앨 낱말은 replace_text로 먼저 지운 뒤 계획을 새로 만든다.`,
+      en: `${n} unsupported ${n === 1 ? 'operation' : 'operations'} (${ids}) cannot keep the character formats. ${reason} ${ways} To drop a word, delete it first with replace_text, then make a new plan.`,
+    }));
+  }
   return lines.join('\n');
 }
 function page(plan_id: string, planDigest: string, rows: Page['rows'], current: number, total: number) {
@@ -182,7 +193,7 @@ export class Plans {
     receipt: Receipter,
     fail: Fail,
     check: () => Promise<void>,
-    probe: (commands: Command[]) => Promise<Receipt>,
+    probe: (commands: Command[], replaced: Compiled['replaced']) => Promise<Receipt>,
     commit: (c: Compiled) => Promise<{ applied: Receipt; meta: Obj }>,
   ): Promise<ToolResult> {
     const { pluginId, conversationId, runId, turnId } = ctx.caller;
@@ -372,7 +383,7 @@ export class Plans {
           if (self) selfPairs.set(op.id, self);
         }
       }
-      const pageSummary = (rows: Page['rows']) => summary(rows, selected.emptySelections, cellOnly, pairs, selfPairs);
+      const pageSummary = (rows: Page['rows']) => summary(rows, selected.emptySelections, cellOnly, pairs, selfPairs, compiled.unfit);
       id = env.token('pl-');
       const pages: Page[] = [];
       const fresh = (): Page => ({ rows: [], tokens: new Set() });
@@ -593,7 +604,7 @@ export class Plans {
       .bind(compiled.commands, env.bridge.pictures, ctx.signal)
       .catch(() => reject(ctx.signal?.aborted ? 'CANCELLED' : 'PLAN_EXPIRED', { reason: 'image_changed' }));
     if (ctx.signal?.aborted) reject('CANCELLED');
-    await probe(commands);
+    await probe(commands, compiled.replaced);
     await check();
     if (ctx.signal?.aborted) reject('CANCELLED');
     if (layoutChanged() || missing().length) reject('OBSERVATION_REQUIRED');

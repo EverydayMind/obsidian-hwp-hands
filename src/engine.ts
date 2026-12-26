@@ -1847,8 +1847,8 @@ export class RhwpEngine {
     if (typeof rewriteFormatting !== 'boolean') throw new HwpHandsError('INVALID_ARGUMENT', 'rewriteFormatting must be boolean.');
     if ((!rewriteFormatting && rewriteVersion !== undefined) || (rewriteFormatting && rewriteVersion !== REWRITE_DIFF_VERSION))
       throw new HwpHandsError('INVALID_ARGUMENT', L({ ko: '지원하지 않는 재작성 알고리즘 버전입니다.', en: "Unsupported rewrite algorithm version." }));
-    if (ranges !== undefined && (!preserveFormatting || rewriteFormatting || normalizeFormAnswer || expectedText === undefined))
-      throw new HwpHandsError('INVALID_ARGUMENT', 'ranges requires expectedText and preserveFormatting only.');
+    if (ranges !== undefined && (!preserveFormatting || rewriteFormatting || expectedText === undefined))
+      throw new HwpHandsError('INVALID_ARGUMENT', 'ranges requires expectedText and preserveFormatting.');
     if (rewriteFormatting) {
       if (expectedText === undefined || preserveFormatting || normalizeFormAnswer || p.address.kind !== 'body' || p.address.cellPath?.length || !p.text
         // eslint-disable-next-line no-control-regex -- Replacement text must reject control characters.
@@ -1888,8 +1888,11 @@ export class RhwpEngine {
       if (expanded(actualRuns).some((id, index) => id !== expectedIds[index])) throw new HwpHandsError('VERIFY_FAILED', L({ ko: '재작성 결과의 글자 서식이 다릅니다.', en: "Rewritten character formatting differs." }));
       return { ok: true };
     }
-    const spans = ranges === undefined ? undefined : replacementSpans(p.text, value, ranges);
-    if (spans && p.text === value) return { ok: true };
+    let spans = ranges === undefined ? undefined : replacementSpans(p.text, value, ranges);
+    if (spans && p.text === value) {
+      if (!normalizeFormAnswer) return { ok: true };
+      ranges = spans = undefined; // Only the format of the answer is left to do.
+    }
     // Without explicit ranges, preserve unchanged runs by applying only the minimal text difference.
     const oldChars = Array.from(p.text), newChars = Array.from(value);
     let start = 0, tail = 0;

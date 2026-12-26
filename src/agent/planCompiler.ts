@@ -4,7 +4,8 @@ import { renumber, type Facts } from './renumberOps';
 import type { PlanParagraphs } from './planParagraphs';
 import { assembleReplacements } from './planReplacements';
 import type { At, AddressedParagraph } from './paragraphList';
-import { REWRITE_DIFF_VERSION } from './rewrite-diff';
+import type { Replacement } from './keptFormats';
+import { shortWord, type Unfit } from './formatRefusal';
 import { addressKey, formCandidates, formHits, cellStructure, cellText, normalizeLabel, selectedTables } from './formOps';
 import { checkHits, checkChange } from './checkOps';
 import {
@@ -23,6 +24,9 @@ type Anchor = {
   nth?: number;
   after_heading?: string;
 };
+/** What a result row says of the words whose character format has no place; the contract has the same limits. */
+export const MAX_FORMAT_WORDS = 5,
+  MAX_FORMAT_WORD = 64;
 export type Op = {
   id: string;
   op: string;
@@ -253,15 +257,15 @@ export function compile(
     return [{ blocks, targets: [p] }];
   }
   const optional = new Map<string, Facts>();
-  const numbered = new Set<string>();
+  const counted = new Set(ops.filter((op) => op.op === 'renumber' || op.op === 'toc_pages').map((op) => op.id));
   const rows = ops.map((op) => {
     if (op.op === 'renumber') {
       if (!index) throw new Error('Missing full paragraph index for renumber');
-      return renumber(op, index, edits, refs, coverage, optional, numbered);
+      return renumber(op, index, edits, refs, coverage, optional);
     }
     if (op.op === 'toc_pages') {
       if (!toc) throw new Error('Missing TOC resolution');
-      return tocEdits(toc, edits, refs, coverage, numbered);
+      return tocEdits(toc, edits, refs, coverage);
     }
     const { id } = op,
       hits = op.at
@@ -449,8 +453,14 @@ export function compile(
     }
   }
   const commands: Command[] = [],
+    /** The found texts that a command replaces, by its index, where their formats are still to be read. */
+    replaced: (Replacement[] | undefined)[] = [],
     rewrites: { paragraph: Paragraph; after: string }[] = [],
     moves: { action: 'delete' | 'insert_after'; index: number; count: number }[] = [];
+  /** Words that have a character format of their own after the rewrites in pieces. */
+  let ownWords: string[] | undefined;
+  /** The operations whose new text has no place for such words. */
+  const unfit = new Map<string, Unfit>();
   const inserts = insertionGroups(edits);
   const ordered = [...refs].sort(
     ([, a], [, b]) => b.address.section - a.address.section || b.address.paragraph - a.address.paragraph,
@@ -462,37 +472,44 @@ export function compile(
       if (text === undefined || text === p.text) continue;
       const { section, paragraph, cellPath } = p.address;
       const item = byTarget.get(target);
-      const ranges = numbered.has(target)
-        ? groups
-            .get(target)!
-            .sort((a, b) => a.start - b.start)
-            .filter((r, i, list) => !r.checkbox || !i || r.start !== list[i - 1].start)
-            .map(({ start, end, text }) => ({ start, end, text }))
-        : undefined;
-      const route = ranges && !item?.facts.formatting.reason ? 'preserveFormatting' : item?.route(text);
+      const parts = groups
+        .get(target)
+        ?.sort((a, b) => a.start - b.start)
+        .filter((r, i, list) => !r.checkbox || !i || r.start !== list[i - 1].start);
+      const found = parts?.map(({ id, start, end, text }): Replacement => ({ start, end, text, ...(counted.has(id) ? { asIs: true } : {}) }));
+      const route = item?.route(text, found);
       if (item) {
         const ids = new Set(edits.filter((e) => e.target === target).map((e) => e.id));
+        // Only the operation whose text cannot keep a format is at fault, not the others in its paragraph.
+        const failed = route?.formatting ? undefined : route?.unfit?.item,
+          fault = failed === undefined ? undefined : parts?.[failed].id;
         for (const row of rows)
           if (ids.has(row.receipt.id)) {
-            if (route) row.data.formatting = route;
+            if (route?.formatting || (fault !== undefined && row.receipt.id !== fault)) row.data.formatting = 'preserveFormatting';
             else {
               row.data.status = 'unsupported';
               row.data.reason = item.facts.formatting.reason ?? 'formatting_not_preserved';
+              if (route?.unfit?.words.length) {
+                row.data.formatWords = route.unfit.words.slice(0, MAX_FORMAT_WORDS).map((word) => shortWord(word.text, MAX_FORMAT_WORD));
+                unfit.set(row.receipt.id, { ...route.unfit, handle: row.receipt.id });
+              }
               delete row.data.after;
               row.receipt.status = 'unresolved';
             }
           }
-        if (!route) continue;
+        if (!route?.formatting) continue;
+        if (route.words) ownWords = [...(ownWords ?? []), ...route.words];
       }
+      // Numbers alone go to their places. For the rest these are decided where the formats are read.
+      const ranges = route?.ranges ?? (found?.every((r) => r.asIs) ? found.map(({ start, end, text }) => ({ start, end, text })) : undefined);
+      if (!ranges && found) replaced[commands.length] = found;
       commands.push({
         type: 'replaceParagraph',
         target: { section, paragraph, ...(cellPath?.length ? { cellPath } : {}) },
         text,
         expectedText: p.text,
         ...(ranges ? { ranges } : {}),
-        ...(route === 'rewriteFormatting'
-          ? { rewriteFormatting: true, rewriteVersion: REWRITE_DIFF_VERSION }
-          : { preserveFormatting: true }),
+        preserveFormatting: true,
         ...(normalized.has(target) ? { normalizeFormAnswer: true } : {}),
       });
       rewrites.push({ paragraph: p, after: text });
@@ -534,6 +551,9 @@ export function compile(
     inserted: structures.reduce((n, s) => n + s.inserted, 0),
     rows,
     commands,
+    replaced,
+    ownWords,
+    unfit,
     coverage,
     allowed,
     rewrites,

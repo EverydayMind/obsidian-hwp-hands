@@ -81,7 +81,6 @@ export function renumber(
   refs: Map<string, Paragraph>,
   coverage: Map<Table, Cell[]>,
   optional: Map<string, Facts>,
-  targets: Set<string>,
 ) {
   const { id } = op;
   const data: Record<string, Json> = { id, op: op.op, status: 'unresolved' };
@@ -208,7 +207,6 @@ export function renumber(
   for (const [{ p, kind, location, table, cell }, hits] of changed) {
     const target = addressKey(p.address);
     refs.set(target, p);
-    targets.add(target);
     blocks.push({ p, kind, location });
     if (table && cell) {
       const cells = coverage.get(table) ?? [];

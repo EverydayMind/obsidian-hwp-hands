@@ -15,7 +15,10 @@ import { SelectionGuard, containerOf, orderOf, type AllowedRange } from './selec
 import { shiftedParagraph, type EditMark, type EditMarks } from './marks';
 import { REWRITE_ALIGNMENT_VERSION, type RewriteSplitHint } from './rewrite-align';
 import { REWRITE_DIFF_VERSION } from './rewrite-diff';
+import { fitFormats, fitReplacements, misleads, ownWords, paragraphFormats, type OwnWord, type ParagraphFormats, type Replacement } from './keptFormats';
+import { ownFormatNotice, ownFormatRefusal, type Unfit } from './formatRefusal';
 import { computeRewrite, type RewriteComputeRequest, type RewriteComputeResult } from './rewrite-compute';
+import { brokenSums, brokenSumsNotice } from './brokenSums';
 
 /**
  * Session-effect tools of the agent facade: edits of the shared working copy, never of the file.
@@ -53,6 +56,8 @@ export interface EditContext {
   /** Internal only: a human may approve one otherwise rejected text replacement. */
   formatException?: boolean;
   formatExceptionApplied?: boolean;
+  /** Internal: the words in a character format of their own after a rewrite in pieces. */
+  ownFormatWords?: string[];
   /** The range the person had selected when submitting the turn; 'stale' when that scope no longer exists. Set by the provider, never by the host. */
   selection?: AllowedRange | 'stale' }
 export interface EditEpoch { path: string; sessionId: string; revision: number; id: string }
@@ -159,9 +164,23 @@ export class Observations {
 class EditError extends Error {
   constructor(readonly code: string, message: string, readonly retryable: boolean, readonly extra: JsonObject = {}, readonly meta: JsonObject = {}, readonly applied: 'no' | 'unknown' = 'no') { super(message); }
 }
+/** The commands of a call with the places where each rewrite keeps the character formats, the words in a format of their own afterwards when a rewrite went in pieces, and what does not fit. */
+interface Fitted { commands?: Command[]; words?: string[]; unfit: Unfit[] }
+/** For each command of a transaction the found texts it replaces, when it is made of such replacements. */
+type Replaced = Array<Replacement[] | undefined>;
+/** The engine's refusal to flatten characters in several formats, if this error is one. */
+function formatRefusal(error: unknown): { reason?: unknown; kind?: unknown } | undefined {
+  const details = error instanceof HwpHandsError && error.details && typeof error.details === 'object' ? error.details as { reason?: unknown; kind?: unknown } : undefined;
+  return details?.reason === 'format-preservation' ? details : undefined;
+}
+type Rewrite = Extract<Command, { type: 'replaceParagraph' }> & { expectedText: string };
+/** A new text for a body or cell paragraph that must keep the formats of the old one. */
+const rewritesWithFormats = (command: Command): command is Rewrite => command.type === 'replaceParagraph' && command.preserveFormatting === true && !command.ranges
+  && command.expectedText !== undefined && ((command.target as { kind?: string }).kind ?? 'body') === 'body';
 class PreviewReady extends Error {
   expectedTextLeadingSpaceAdjusted?: Array<{ handle: string; expected: number; current: number }>;
   rewriteDetails?: JsonObject;
+  ownFormatWords?: string[];
   constructor(readonly result: Receipt, readonly commands: string[], readonly changed: Change[], readonly summary?: string) { super('preview'); }
 }
 interface Match { paragraph: Paragraph; handle: string; offsets: number[] }
@@ -258,11 +277,12 @@ export class AgentEdits {
       if (runCtx.formatExceptionApplied) return { ...result,
         content: [...result.content, { type: 'text', text: L({ ko: '사용자가 이 편집의 서식 보존 예외를 승인했다. 글자 서식이 달라졌을 수 있으므로 확인해야 한다.', en: "The user approved a formatting preservation exception for this edit. Character formatting may have changed; inspect it." }) }],
         structuredContent: { ...result.structuredContent, formatPreservation: 'waived' } };
+      if (runCtx.ownFormatWords) return { ...result, content: [...result.content, { type: 'text', text: ownFormatNotice(runCtx.ownFormatWords) }] };
       return result;
     } catch (error) {
       if (error instanceof PreviewReady) {
         const result = error.result;
-        return { content: [{ type: 'text', text: LT({ ko: () => `실제 엔진 미리보기 통과. 작업본을 복원했고 적용·저장은 하지 않았다. 예상 변경: ${error.summary ?? error.commands.slice(0, 20).join(', ')}. 실적용에는 현재 문서의 대상·관측·선택을 다시 검증한다.`, en: () => `Real-engine preview passed. The working copy was restored; nothing was applied or saved. Projected changes: ${error.summary ?? error.commands.slice(0, 20).join(', ')}. Applying requires revalidating the current document target, observations, and selection.` }) + truncationNotice(error.rewriteDetails ? 0 : error.changed.length, 10, result.changedPages.length) }],
+        return { content: [{ type: 'text', text: LT({ ko: () => `실제 엔진 미리보기 통과. 작업본을 복원했고 적용·저장은 하지 않았다. 예상 변경: ${error.summary ?? error.commands.slice(0, 20).join(', ')}. 실적용에는 현재 문서의 대상·관측·선택을 다시 검증한다.`, en: () => `Real-engine preview passed. The working copy was restored; nothing was applied or saved. Projected changes: ${error.summary ?? error.commands.slice(0, 20).join(', ')}. Applying requires revalidating the current document target, observations, and selection.` }) + truncationNotice(error.rewriteDetails ? 0 : error.changed.length, 10, result.changedPages.length) }, ...(error.ownFormatWords ? [{ type: 'text' as const, text: ownFormatNotice(error.ownFormatWords) }] : [])],
           structuredContent: { ok: true, preview: true, executable: true, changed: error.rewriteDetails ? error.changed : error.changed.slice(0, 10), operations: error.rewriteDetails ? error.commands : error.commands.slice(0, 20), operationCount: error.commands.length, ...(error.expectedTextLeadingSpaceAdjusted ? { expectedTextLeadingSpaceAdjusted: error.expectedTextLeadingSpaceAdjusted } : {}), ...(error.rewriteDetails ?? {}),
             truncated: error.rewriteDetails ? false : error.changed.length > 10 || error.commands.length > 20, ...(error.summary ? { summary: error.summary } : {}),
             changedPages: result.changedPages.slice(0, 50).map(page => page + 1), pageCountBefore: result.pageCountBefore, pageCountAfter: result.pageCountAfter,
@@ -289,24 +309,28 @@ export class AgentEdits {
         _meta: { 'dev.agentinterop/error': { code, retryable }, ...receipt(applied), ...(known ? error.meta : {}) } };
     }
   }
-  private async execute(ctx: CallerContext, state: State, epoch: EditEpoch, commands: Command[], changed: Change[] = [], summary?: string): Promise<Receipt> {
+  private async execute(ctx: CallerContext, state: State, epoch: EditEpoch, commands: Command[], changed: Change[] = [], summary?: string, replaced: Replaced = []): Promise<Receipt> {
     const options: TransactionOptions = { expectedRevision: state.revision, origin: 'api', ...(ctx.preview ? { dryRun: true } : {}) };
+    const fitting: { done?: Fitted } = {};
     let result: Receipt;
     try {
-      result = await this.env.bridge.transaction(epoch.path, commands, options, actorIdOf(ctx.caller), ctx.signal);
+      result = await this.send(ctx, state, epoch, commands, options, replaced, fitting);
+      ctx.ownFormatWords = fitting.done?.words;
     } catch (error) {
-      const command = commands[0];
-      const details = error instanceof HwpHandsError && error.details && typeof error.details === 'object' ? error.details as { reason?: unknown; kind?: unknown } : undefined;
-      if (details?.reason !== 'format-preservation' || ctx.signal?.aborted) throw error;
+      const command = commands[0], details = formatRefusal(error);
+      if (!details || ctx.signal?.aborted) throw error;
+      const own = fitting.done?.unfit.length ? ownFormatRefusal(fitting.done.unfit) : undefined;
       const refuse = (confirmation: string, suggestion: string, message: string): never => {
-        throw new EditError('FORMAT_PRESERVATION_REQUIRED', message, false,
-          { rule: 'format-preservation', suggestion, preview: ctx.preview === true, commandCount: commands.length, confirmation });
+        // The dialog is one way on; the words that would need none are the other.
+        const ways = own && ['requested', 'pending', 'rejected'].includes(confirmation) ? ` ${own.ways}` : '';
+        throw new EditError('FORMAT_PRESERVATION_REQUIRED', own ? `${message} ${own.reason}` : message, false,
+          { rule: 'format-preservation', suggestion: suggestion + ways, preview: ctx.preview === true, commandCount: commands.length, confirmation });
       };
-      const inspect = L({ ko: 'read_document(mode="formatting", target=해당 문단 핸들)로 서식을 읽고, 현재 원문과 수정안을 비교한 뒤 같은 서식 구간으로 나눈다.', en: "Read formatting with read_document(mode=\"formatting\", target=the paragraph handle), compare the current original and proposal, then split into uniformly formatted runs." });
+      const inspect = own ? own.ways : L({ ko: 'read_document(mode="formatting", target=해당 문단 핸들)로 서식을 읽고, 현재 원문과 수정안을 비교한 뒤 같은 서식 구간으로 나눈다.', en: "Read formatting with read_document(mode=\"formatting\", target=the paragraph handle), compare the current original and proposal, then split into uniformly formatted runs." });
       if (ctx.preview) return refuse('not_requested', LT({ ko: () => `${inspect} 미리보기에서는 예외 확인창이 열리지 않는다.${ctx.formatException && details.kind === 'mixed-length' && this.env.approveFormatException ? ' 변경안을 검토한 뒤 단일 문단의 실제 편집에서만 예외 확인을 요청할 수 있다.' : ''}`, en: () => `${inspect} Exception dialogs do not open in preview.${ctx.formatException && details.kind === 'mixed-length' && this.env.approveFormatException ? ' After reviewing the proposal, you may request exception confirmation only for an actual single-paragraph edit.' : ''}` }),
         L({ ko: '서식 보존 미리보기가 실패했다. 편집하지 않았으며 예외 확인창도 열지 않았다.', en: "Formatting preservation preview failed. Nothing was edited and no exception dialog was opened." }));
       if (!ctx.formatException || details.kind !== 'mixed-length' || commands.length !== 1 || command?.type !== 'replaceParagraph'
-        || command.preserveFormatting !== true || command.expectedText === undefined) return refuse('not_available', LT({ ko: () => `${inspect} 한 문단씩 다시 검토한다.`, en: () => `${inspect} Review one paragraph at a time again.` }),
+        || command.preserveFormatting !== true || command.expectedText === undefined) return refuse('not_available', own ? inspect : LT({ ko: () => `${inspect} 한 문단씩 다시 검토한다.`, en: () => `${inspect} Review one paragraph at a time again.` }),
         L({ ko: '이 편집은 서식 보존이 불가능해 거절했다. 예외 확인창은 열지 않았다.', en: "This edit was refused because formatting cannot be preserved. No exception dialog was opened." }));
       if (!this.env.approveFormatException) return refuse('unavailable', LT({ ko: () => `${inspect} 사람의 확인창을 사용할 수 없으므로 화면에서 직접 편집한다.`, en: () => `${inspect} A confirmation dialog is unavailable; edit directly onscreen.` }),
         L({ ko: '서식 보존이 불가능하며 이 환경에는 예외 확인창이 없다. 편집하지 않았다.', en: "Formatting cannot be preserved and this environment has no exception dialog. Nothing was edited." }));
@@ -341,20 +365,92 @@ export class AgentEdits {
       ctx.formatExceptionApplied = true;
     }
     // Exit before any facade ledger, handle, selection or review-mark bookkeeping.
-    if (ctx.preview) throw new PreviewReady(result, commands.map(c => c.type), changed, summary);
+    if (ctx.preview) {
+      const ready = new PreviewReady(result, commands.map(c => c.type), changed, summary);
+      ready.ownFormatWords = ctx.ownFormatWords;
+      throw ready;
+    }
     return result;
   }
-  private probe(ctx: CallerContext, state: State, epoch: EditEpoch, commands: Command[]): Promise<Receipt> {
-    return this.env.bridge.transaction(epoch.path, commands, { expectedRevision: state.revision, dryRun: true, origin: 'api' }, actorIdOf(ctx.caller), ctx.signal);
+  /** One transaction. A rewrite that would flatten character formats or leave them on other words goes in pieces, or not at all. */
+  private async send(ctx: CallerContext, state: State, epoch: EditEpoch, commands: Command[], options: TransactionOptions, replaced: Replaced = [], fitting: { done?: Fitted } = {}): Promise<Receipt> {
+    const transaction = (list: Command[], more: TransactionOptions = options) => this.env.bridge.transaction(epoch.path, list, more, actorIdOf(ctx.caller), ctx.signal);
+    // Where the engine would leave formats on other words without a refusal, the formats are read first.
+    if (commands.some((command, index) => rewritesWithFormats(command) && misleads(command.expectedText, command.text, replaced[index]))) {
+      const { commands: pieces, unfit } = fitting.done = await this.fitted(ctx, state, epoch, commands, replaced);
+      if (!unfit.length) return transaction(pieces ?? commands);
+      // Anything else the engine refuses in these commands, such as a paragraph with a protected object, comes before the formats.
+      await transaction(commands, { ...options, dryRun: true });
+      const { reason, ways } = ownFormatRefusal(unfit);
+      throw new HwpHandsError('INVALID_ARGUMENT', `${reason} ${ways}`, { reason: 'format-preservation', kind: 'own-format' });
+    }
+    return transaction(commands).catch(async error => {
+      if (formatRefusal(error)?.kind !== 'mixed-length' || !commands.some(rewritesWithFormats)) throw error;
+      const { commands: pieces, unfit } = fitting.done = await this.fitted(ctx, state, epoch, commands, replaced);
+      if (!pieces || unfit.length) throw error;
+      return transaction(pieces);
+    });
+  }
+  private async fitted(ctx: CallerContext, state: State, epoch: EditEpoch, commands: Command[], replaced: Replaced): Promise<Fitted> {
+    const { query, documents } = this.env.api;
+    const paragraphs = await query.paragraphs(epoch.path, { includeCells: true });
+    const model = await query.formatting(epoch.path, { runs: 'model', includeNativeShape: false });
+    const handles = await this.env.handles(epoch, paragraphs), current = await documents.state(epoch.path);
+    if (ctx.signal?.aborted) throw new HwpHandsError('CANCELLED', L({ ko: '편집이 취소됐다.', en: "Editing was cancelled." }));
+    if (current.sessionId !== state.sessionId || current.revision !== state.revision) throw new HwpHandsError('REVISION_CONFLICT', 'The document changed while its formats were read.');
+    const runs = new Map(model.paragraphs.filter(item => item.address.kind === 'body').map(item => [addressKey(item.address as BodyAddress), item.characterRuns]));
+    const before = new Map(paragraphs.map((item, index) => [addressKey(item.address), { ...item, handle: handles[index] }]));
+    const now = new Map<string, { text: string; formats: ParagraphFormats; split?: boolean }>(), unfit: Unfit[] = [];
+    let placed = false;
+    const fitted = commands.map((command, index) => {
+      if (!rewritesWithFormats(command)) return command;
+      const key = addressKey(command.target as BodyAddress), old = before.get(key), places = replaced[index];
+      // Several commands for one paragraph follow each other, so each starts from what the one before it leaves.
+      const at = now.get(key) ?? (old && { text: old.text, formats: paragraphFormats(old.text, runs.get(key) ?? [], command.normalizeFormAnswer) });
+      if (!old || at?.text !== command.expectedText) return command;
+      const fit = places ? fitReplacements(at.text, places, at.formats) : fitFormats(at.text, command.text, at.formats);
+      if (fit.why) {
+        unfit.push({ handle: old.handle, why: fit.why, words: fit.words, drop: this.dropCall(epoch.path, old, fit.words[0]) });
+        return command;
+      }
+      now.set(key, { text: command.text, formats: { ...at.formats, runs: fit.runs }, split: fit.split || at.split });
+      if (!fit.ranges) return command;
+      placed = true;
+      return { ...command, ranges: fit.ranges };
+    });
+    const split = [...now.values()].filter(item => item.split);
+    return { ...(placed ? { commands: fitted } : {}), ...(split.length ? { words: split.flatMap(item => ownWords(item.text, item.formats)) } : {}), unfit };
+  }
+  /** The replace_text call that deletes this word of a paragraph as the document has it now, or none when no such call is valid. */
+  private dropCall(path: string, paragraph: Paragraph & { handle: string }, word: OwnWord | undefined): JsonObject | undefined {
+    if (!word?.text.trim() || word.text.length > 1000) return undefined;
+    const [match] = this.matches([paragraph], [paragraph.handle], word.text, paragraph.handle), index = match?.offsets.indexOf(word.at) ?? -1;
+    if (index < 0) return undefined;
+    return { path, find: word.text, replace: '', within: paragraph.handle, ...(match.offsets.length > 1 ? { occurrence: 'nth', occurrenceIndex: index + 1 } : {}) };
+  }
+  private async probe(ctx: CallerContext, state: State, epoch: EditEpoch, commands: Command[], replaced?: Replaced): Promise<Receipt> {
+    const fitting: { done?: Fitted } = {};
+    try {
+      return await this.send(ctx, state, epoch, commands, { expectedRevision: state.revision, dryRun: true, origin: 'api' }, replaced, fitting);
+    } catch (error) {
+      if (!fitting.done?.unfit.length || !formatRefusal(error)) throw error;
+      // A plan has no exception dialog; it is told the words that stand in the way.
+      const { reason, ways } = ownFormatRefusal(fitting.done.unfit);
+      throw new EditError('FORMAT_PRESERVATION_REQUIRED', reason, false, { rule: 'format-preservation', suggestion: ways, commandCount: commands.length, confirmation: 'not_available' });
+    }
   }
 
   private run(name: string, args: JsonObject, ctx: CallerContext, state: State, epoch: EditEpoch, receipt: Receipter, guard?: SelectionGuard): Promise<ToolResult> {
     if (isPlanTool(name)) {
       const operation=operationId([state.path,name,args]),fail=this.failer(receipt,operation);
       return this.plans.run(name,args,ctx,state,epoch,guard,this.env,this.observations,receipt,fail,
-        ()=>this.unchanged(state,epoch,fail),commands=>this.probe(ctx,state,epoch,commands),
-        c=>this.commit(name,ctx,state,epoch,receipt,operation,c.commands,c.rows.filter(r=>r.receipt.status==='applied').map(r=>({handle:r.blocks.at(-1)!.location,before:r.receipt.before,after:r.receipt.after})),
-          {structural:!!c.moves.length || !!c.structures.length,summary:L({ko:'편집 계획 적용',en:'Applied edit plan'}),marks:c.rewrites.map(r=>({address:r.paragraph.address}))}));
+        ()=>this.unchanged(state,epoch,fail),(commands,replaced)=>this.probe(ctx,state,epoch,commands,replaced),
+        async c=>{
+          const done=await this.commit(name,ctx,state,epoch,receipt,operation,c.commands,c.rows.filter(r=>r.receipt.status==='applied').map(r=>({handle:r.blocks.at(-1)!.location,before:r.receipt.before,after:r.receipt.after})),
+            {structural:!!c.moves.length || !!c.structures.length,replaced:c.replaced,summary:L({ko:'편집 계획 적용',en:'Applied edit plan'}),marks:c.rewrites.map(r=>({address:r.paragraph.address}))});
+          if(c.ownWords)ctx.ownFormatWords=[...c.ownWords,...(ctx.ownFormatWords??[])];
+          return done;
+        });
     }
     if (name === 'update_section') return this.section(args, ctx, state, epoch, receipt, guard);
     if (name === 'edit_styles') return this.styles(args, ctx, state, epoch, receipt, guard);
@@ -474,17 +570,19 @@ export class AgentEdits {
     if (!edits.length) return { content: [{ type: 'text', text: LT({ ko: () => `"${find}"는 이미 같은 문구다. 바꾼 것이 없다.`, en: () => `"${find}" is already the same text. Nothing changed.` }) }], structuredContent: { ok: true, changed: [], replaced: 0, undoAvailable: false },
       _meta: receipt('no', { operationId: operation }) };
     if (ctx.signal?.aborted) return fail('CANCELLED', L({ ko: '편집이 취소됐다.', en: "Editing was cancelled." }), false);
+    const replaced: Replaced = [];
     const commands: Command[] = edits.flatMap(edit => {
       let current = edit.paragraph.text;
       // Separate matches must never delete and reinsert the unchanged text between them.
       return [...edit.offsets].reverse().map(offset => {
-        const source = Array.from(current), expectedText = current;
-        current = source.slice(0, offset).join('') + replace + source.slice(offset + needleLength).join('');
+        const source = Array.from(current), expectedText = current, start = source.slice(0, offset).join(''), found = source.slice(offset, offset + needleLength).join('');
+        current = start + replace + source.slice(offset + needleLength).join('');
+        replaced.push([{ start: start.length, end: start.length + found.length, text: replace }]);
         return { type: 'replaceParagraph' as const, target: target(edit.paragraph.address), text: current, expectedText, preserveFormatting: true };
       });
     });
     if (commands.length > MAX_COMMANDS) return fail('LIMIT_EXCEEDED', LT({ ko: () => `한 번에 바꿀 수 있는 문구는 ${MAX_COMMANDS}개다. within으로 범위를 나눠라.`, en: () => `At most ${MAX_COMMANDS} phrases can be changed per call. Split the scope with within.` }), true, { limit: MAX_COMMANDS });
-    const applied = await this.execute(ctx, state, epoch, commands, edits.map(edit => ({ handle: edit.handle, before: clip(edit.paragraph.text), after: clip(edit.after) }))).catch(error => {
+    const applied = await this.execute(ctx, state, epoch, commands, edits.map(edit => ({ handle: edit.handle, before: clip(edit.paragraph.text), after: clip(edit.after) })), undefined, replaced).catch(error => {
       if (!(error instanceof HwpHandsError) || (error.details as { reason?: unknown } | undefined)?.reason !== 'anchored-content') throw error;
       return fail('PROTECTED_CONTENT', L({ ko: '보호된 개체가 있는 문단이라 편집하지 않았다. 위치 보기로 열어 사람이 직접 고쳐야 한다.', en: "The paragraph contains protected objects; nothing was edited. A person must open it with reveal and edit directly." }), false, {},
         { 'dev.agentinterop/reveal': edits.length === 1 ? { handle: edits[0].handle } : {} });
@@ -1097,11 +1195,11 @@ export class AgentEdits {
   }
   /** One transaction for the whole call. `structural` edits move addresses, so every handle and observation of the document expires. */
   private async commit(tool: string, ctx: CallerContext, state: State, epoch: EditEpoch, receipt: Receipter, operation: string, commands: Command[], changed: Change[],
-    options: { structural?: boolean; observed?: Shown[]; summary: string; marks?: EditMark[]; moved?: { section: number; changes: Array<{ action: 'insert_after' | 'insert_before' | 'delete'; index: number; count: number }> } }): Promise<{ applied: Receipt; pages: number[]; meta: JsonObject }> {
+    options: { structural?: boolean; replaced?: Replaced; observed?: Shown[]; summary: string; marks?: EditMark[]; moved?: { section: number; changes: Array<{ action: 'insert_after' | 'insert_before' | 'delete'; index: number; count: number }> } }): Promise<{ applied: Receipt; pages: number[]; meta: JsonObject }> {
     const fail = this.failer(receipt, operation);
     if (commands.length > MAX_COMMANDS) fail('LIMIT_EXCEEDED', LT({ ko: () => `한 번에 낼 수 있는 편집 명령은 ${MAX_COMMANDS}개다. 나눠서 요청하라.`, en: () => `At most ${MAX_COMMANDS} edit commands per call. Split the request.` }), true, { limit: MAX_COMMANDS });
     if (ctx.signal?.aborted) fail('CANCELLED', L({ ko: '편집이 취소됐다.', en: "Editing was cancelled." }), false);
-    const applied = await this.execute(ctx, state, epoch, commands, changed, options.summary);
+    const applied = await this.execute(ctx, state, epoch, commands, changed, options.summary, options.replaced);
     this.last.set(epoch.path, { conversation: conversationOf(ctx.caller), sessionId: applied.sessionId, revision: applied.revision });
     this.note(epoch.path, applied, tool, options.summary);
     this.env.marks?.add(epoch.path, applied.sessionId, state.revision, applied.revision, options.marks ?? [], options.moved);
@@ -1299,7 +1397,8 @@ export class AgentEdits {
         inputAt(at, cover ? { rule: 'merged-cell anchor', allowed: { row: cover.row + 1, col: cover.col + 1 }, cell: cellHandle(cover) } : { rule: 'existing cell' }));
     };
     const text = (cell: Table['cells'][number]): string => cell.paragraphs.map(paragraph => paragraph.text).join('\n').trim();
-    const requireUncovered = async (cells: Table['cells']): Promise<void> => {
+    /** Returns the cells of the table under a floating object, none of them in `cells`. */
+    const requireUncovered = async (cells: Table['cells']): Promise<number[]> => {
       let coverage: { coveredCellIndices: number[]; complete: boolean };
       try { coverage = await this.env.api.query.tableCoverage(epoch.path, origin, { sessionId: state.sessionId, expectedRevision: state.revision }); }
       catch (error) {
@@ -1311,6 +1410,7 @@ export class AgentEdits {
       if (occupied.length) return fail('PROTECTED_CONTENT', LT({ ko: () => `${occupied.map(cellHandle).join(', ')} 칸에 떠 있는 그림이나 개체가 겹쳐 있어 편집하지 않았다.`, en: () => `Floating pictures or objects overlap cells ${occupied.map(cellHandle).join(', ')}; nothing was edited.` }), false,
         { cells: occupied.map(cellHandle), rule: 'floating object over cell' });
       if (!coverage.complete) return fail('UNSUPPORTED_TARGET', L({ ko: '표에 겹친 개체 위치를 모두 확인하지 못해 칸을 편집하지 않았다.', en: "Could not verify all overlapping object positions; no cells were edited." }), false);
+      return coverage.coveredCellIndices;
     };
 
     if (args.checkBoxes !== undefined) {
@@ -1537,13 +1637,14 @@ export class AgentEdits {
     observe(wanted.map(item => item.cell), true);
     const edits = wanted.filter(item => item.text !== item.cell.paragraphs[0].text);
     if (!edits.length) return { content: [{ type: 'text', text: L({ ko: '표 칸이 이미 같은 내용이다. 바꾼 것이 없다.', en: "Table cells already contain identical content. Nothing changed." }) }], structuredContent: { ok: true, changed: [], undoAvailable: false }, _meta: receipt('no', { operationId: operation }) };
-    await requireUncovered(edits.map(item => item.cell));
+    const covered = await requireUncovered(edits.map(item => item.cell));
     const changed = edits.map(item => ({ handle: `${cellHandle(item.cell)}.p1`, before: clip(item.cell.paragraphs[0].text), after: clip(item.text) }));
     const { applied, pages, meta } = await this.commit('update_table', ctx, state, epoch, receipt, operation,
       edits.map(item => ({ type: 'replaceParagraph', target: target(item.cell.paragraphs[0].address), text: item.text, expectedText: item.cell.paragraphs[0].text, preserveFormatting: true, normalizeFormAnswer: true })), changed,
       { marks: edits.map(item => ({ address: item.cell.paragraphs[0].address })), summary: LT({ ko: () => `표 칸 ${edits.length}개 고침`, en: () => `Changed ${edits.length} table cells` }), observed: edits.map(item => ({ handle: `${cellHandle(item.cell)}.p1`, address: item.cell.paragraphs[0].address, text: item.text, full: Array.from(item.text).length <= PREVIEW_CHARS })) });
     guard?.rewritten(edits.map(item => ({ paragraph: item.cell.paragraphs[0], after: item.text })), applied.revision);
-    return { content: [{ type: 'text', text: LT({ ko: () => `표 칸 ${edits.length}개 고침: ${changed.map(item => item.handle).slice(0, 10).join(', ')}${changed.length > 10 ? ' 등' : ''}.`, en: () => `Changed ${edits.length} table cells: ${changed.map(item => item.handle).slice(0, 10).join(', ')}${changed.length > 10 ? ' and others' : ''}.` }) + truncationNotice(changed.length, 20, pages.length) }],
+    const sums = brokenSumsNotice(brokenSums(table, new Map(edits.map(item => [item.cell.index, item.text])), covered));
+    return { content: [{ type: 'text', text: LT({ ko: () => `표 칸 ${edits.length}개 고침: ${changed.map(item => item.handle).slice(0, 10).join(', ')}${changed.length > 10 ? ' 등' : ''}.`, en: () => `Changed ${edits.length} table cells: ${changed.map(item => item.handle).slice(0, 10).join(', ')}${changed.length > 10 ? ' and others' : ''}.` }) + sums + truncationNotice(changed.length, 20, pages.length) }],
       structuredContent: { ok: true, changed: changed.slice(0, 20), changedPages: pages.slice(0, 50), undoAvailable: applied.canUndo }, _meta: meta };
   }
 
