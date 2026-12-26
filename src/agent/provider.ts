@@ -83,6 +83,8 @@ export interface AgentCapabilityProvider {
 }
 
 const READ_BUDGET_CHARS = 8000;
+/** What a host shows of one result, text and structured values together, before it cuts the end. */
+const HOST_RESULT_CHARS = 12000;
 const MAX_BLOCKS = 80;
 const MAX_MATCHES = 20;
 /** Documents one conversation may keep open with no view on them, and leases of all conversations together. */
@@ -256,6 +258,18 @@ function createUnwrappedProvider(api: HwpHandsApiV1, options: AgentProviderOptio
     if (!stamp || result.isError) return result;
     return { ...result, structuredContent: { ...result.structuredContent,
       source: { kind: 'working-copy', path: stamp.path!, sessionId: stamp.sessionId!, revision: stamp.revision! } } };
+  };
+  // Without the editing tools a host sees only reading tools and cannot tell why, so a model asked for an edit
+  // keeps searching. Said beside the usage text it changes nothing; said right after the document it does.
+  const withReadOnly = (result: ToolResult): ToolResult => {
+    const [first, ...rest] = result.content ?? [];
+    if (edits || result.isError || first?.type !== 'text') return result;
+    const text = `${first.text}\n${L({
+      ko: "HWP Hands의 편집 도구가 꺼져 있어 지금은 읽기만 됩니다. 고치려면 사용자가 Obsidian 설정 → HWP Hands → 'AI 에이전트 편집 도구 허용'을 켜고, Verbex 같은 호스트에서 HWP Hands를 다시 승인해야 합니다.",
+      en: "The editing tools of HWP Hands are off, so documents can only be read now. To edit, the user has to turn on Obsidian settings → HWP Hands → 'Allow AI agent editing tools' and approve HWP Hands again in the host, such as Verbex." })}`;
+    // A cut would take the cursor of a long page, which is worth more than this line.
+    if (text.length + JSON.stringify(result.structuredContent ?? {}).length + 1 > HOST_RESULT_CHARS) return result;
+    return { ...result, content: [{ ...first, text }, ...rest] };
   };
   const tablesOf = async (epoch: Epoch): Promise<Table[]> => {
     if (epoch.tables) return epoch.tables;
@@ -970,8 +984,12 @@ function createUnwrappedProvider(api: HwpHandsApiV1, options: AgentProviderOptio
           return withWorkingCopySource({ content: [{ type: 'text', text: L({ ko: '표 구조 확인 완료', en: 'Table inspection complete' }) }],
             structuredContent: { path: snapshot.path, revision: snapshot.revision, ...grid }, _meta: resource(snapshot) });
         }
-        if (name === 'read_document') return withWorkingCopySource(await read(args ?? {}, ctx));
-        if (name === 'find_text') return withWorkingCopySource(await find(args ?? {}, ctx));
+        if (name === 'read_document') {
+          const result = withWorkingCopySource(await read(args ?? {}, ctx));
+          // The other modes end with JSON that a reader may parse as it is.
+          return (args?.mode ?? 'blocks') === 'blocks' ? withReadOnly(result) : result;
+        }
+        if (name === 'find_text') return withReadOnly(withWorkingCopySource(await find(args ?? {}, ctx)));
         if (edits && EDIT_TOOL_NAMES.includes(name)) {
           const selection = editor.allowed(ctx?.scope, ctx?.caller);
           return await edits.call(name, args ?? {}, { ...ctx, ...(selection ? { selection } : {}) });
