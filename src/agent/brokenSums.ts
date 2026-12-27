@@ -63,7 +63,7 @@ const MOST_SIGNED_PARTS = 300;
 const RICHEST = 4;
 /** Items, subtotals, totals and a grand total. */
 const MOST_LEVELS = 3;
-const MOST_TOLD = 6;
+const MOST_TOLD = 12;
 
 function parse(text: string): Num | null {
   if (NOTHING.test(text)) return { units: 0n, places: 0, blank: true };
@@ -253,9 +253,16 @@ export function brokenSums(table: Table, changed: ReadonlyMap<number, string>, c
     return { row: cell.row, col: cell.col, text, before: parse(old), after, then: after, unknown: false, doubt: false,
       changed: changed.has(cell.index), writable: cell.paragraphs.length === 1 && !covered.includes(cell.index) };
   });
+  // A merged cell takes no part in a sum. When it holds a number inside the range, the added places are named one by one.
+  const merged = table.cells.filter((cell) => (cell.rowSpan > 1 || cell.colSpan > 1) && written(parse((changed.get(cell.index) ?? cell.paragraphs.map((paragraph) => paragraph.text).join('\n')).trim())));
+  const passed = ({ along, from, to, cell }: ReturnType<typeof allSums>[number]): boolean => merged.some((other) => {
+    const [line, start, size, first, span] = along === 'row' ? [cell.row, other.row, other.rowSpan, other.col, other.colSpan] : [cell.col, other.col, other.colSpan, other.row, other.rowSpan];
+    return line >= start && line < start + size && first <= to && first + span > from;
+  });
   const sums = new Map<Cell, ReturnType<typeof allSums>>();
   for (const sum of [...allSums(cells, 'row'), ...allSums(cells, 'column')])
-    if (written(sum.cell.after)) sums.set(sum.cell, [...sums.get(sum.cell) ?? [], sum]);
+    if (written(sum.cell.after)) sums.set(sum.cell, [...sums.get(sum.cell) ?? [], !sum.only && passed(sum)
+      ? { ...sum, only: sum.parts.filter((part) => written(part.after)).map((part) => (sum.along === 'row' ? part.col : part.row)).sort((a, b) => a - b) } : sum]);
   const told: BrokenSum[] = [], open = new Set<Cell>(), done = new Set<Cell>();
   // The parts first: a total of other totals is judged with these set right.
   const settle = (cell: Cell): void => {
@@ -289,10 +296,12 @@ export function brokenSums(table: Table, changed: ReadonlyMap<number, string>, c
   return [...told.filter((sum) => !sum.follows), ...told.filter((sum) => sum.follows)];
 }
 
+/** Those that the sentences name. */
+export const namedSums = (broken: BrokenSum[]): BrokenSum[] => broken.slice(0, MOST_TOLD);
 /** The sentences for the caller; empty when nothing was broken. */
 export function brokenSumsNotice(broken: BrokenSum[]): string {
   if (!broken.length) return '';
-  const told = broken.slice(0, MOST_TOLD), rest = broken.length - told.length;
+  const told = namedSums(broken), rest = broken.length - told.length;
   const left = told.filter((item) => !item.doubt), doubtful = told.filter((item) => item.doubt);
   const cells = left.every((item) => item.writable)
     ? JSON.stringify(left.map((item) => ({ row: item.row + 1, col: item.col + 1, text: item.sum }))) : '';
@@ -307,7 +316,7 @@ export function brokenSumsNotice(broken: BrokenSum[]): string {
       const way = cells ? `같은 표에 overwrite: true와 cells: ${cells}를 주어 ` : '';
       return [
         ' 고치기 전에는 맞던 합이 이제 맞지 않는다.',
-        ...left.map(fact), ...(left.length ? [`합계 칸이면 ${way}함께 고쳐라.`] : []),
+        ...left.map(fact), ...(left.length ? [`합계 칸이면 ${way}함께 고쳐라. 고치지 않으면 합계가 맞지 않게 됐다고 답에 적어라.`] : []),
         ...doubtful.map(fact), ...(doubtful.length ? ['잘못 적은 것이면 고치고, 사용자가 정해 준 값이면 그대로 두고 더한 값과 다르다고 알려라.'] : []),
         ...(rest ? [`이런 곳이 ${rest}곳 더 있다.`] : []),
       ].join(' ');
@@ -322,7 +331,7 @@ export function brokenSumsNotice(broken: BrokenSum[]): string {
       const way = cells ? ` in the same table with overwrite: true and cells: ${cells}` : ' too';
       return [
         ' Sums that were right before this edit no longer are.',
-        ...left.map(fact), ...(left.length ? [`If these cells are totals, correct them${way}.`] : []),
+        ...left.map(fact), ...(left.length ? [`If these cells are totals, correct them${way}. If you leave them, say in your answer that totals no longer add up.`] : []),
         ...doubtful.map(fact), ...(doubtful.length ? ['Correct it if it is a slip; if the user gave the number, keep it and say that it differs from the sum.'] : []),
         ...(rest ? [`There are ${rest} more such places.`] : []),
       ].join(' ');

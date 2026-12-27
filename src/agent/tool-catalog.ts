@@ -197,7 +197,7 @@ const EDIT_TOOLS: JsonObject[] = [
   },
   {
     name: 'update_table', title: L({ ko: '한글 문서 표 고치기', en: "Edit HWP document table" }),
-    description: L({ ko: '표 행을 넣거나 지우는 것은 이 도구다(plan_edits의 delete_paragraph는 본문 문단만 지운다). 본문 표를 편집한다. cells, match+set, checkBoxes, backgrounds, insertRowAfter, deleteRow, insertColumnAfter, deleteColumn, merge, split, deleteTable 중 하나만 지정한다. 행·열은 1부터, 병합 칸은 첫 칸이다. cells는 칸 내용을 바꾸며 기존 글이 있으면 overwrite:true가 필요하다. match+set은 머리글과 값으로 유일한 행을 고른다. checkBoxes는 글자나 글머리표의 □를 ☑로 바꾼다. 겹친 개체가 있는 칸은 채우거나 체크하지 않는다. backgrounds는 #RRGGBB 또는 none이다. 행·열 삽입과 삭제, 직사각형 병합과 원래 격자 분할, 표 삭제를 지원한다. 삭제할 내용·병합 대상과 선택 범위를 보호하며 구조 변경 뒤 핸들은 만료된다. 대상 칸을 먼저 read_document로 확인하라.', en: "This tool inserts and deletes table rows (plan_edits delete_paragraph deletes only body paragraphs). Edits a body table. Specify exactly one of cells, match+set, checkBoxes, backgrounds, insertRowAfter, deleteRow, insertColumnAfter, deleteColumn, merge, split, deleteTable. Rows/columns are 1-based; address merged cells by their first cell. cells replaces content; existing text requires overwrite:true. match+set selects a unique row by header/value. checkBoxes changes text/bullet □ to ☑. Does not fill/check cells overlapped by objects. backgrounds accepts #RRGGBB or none. Supports inserting/deleting rows/columns, rectangular merges, splitting to the original grid, and deleting tables. Protects deleted content, merge targets, and selection scope. Structural changes expire handles. Inspect target cells with read_document first." }),
+    description: L({ ko: '표 행을 넣거나 지우는 것은 이 도구다(plan_edits의 delete_paragraph는 본문 문단만 지운다). 본문 표를 편집한다. cells, match+set, checkBoxes, backgrounds, insertRowAfter(+새 행의 cells), deleteRow, insertColumnAfter, deleteColumn, merge, split, deleteTable 중 하나만 지정한다. 행·열은 1부터, 병합 칸은 첫 칸이다. cells는 칸 내용을 바꾸며 기존 글이 있으면 overwrite:true가 필요하다. match+set은 머리글과 값으로 유일한 행을 고른다. checkBoxes는 글자나 글머리표의 □를 ☑로 바꾼다. 겹친 개체가 있는 칸은 채우거나 체크하지 않는다. backgrounds는 #RRGGBB 또는 none이다. 행·열 삽입과 삭제, 직사각형 병합과 원래 격자 분할, 표 삭제를 지원한다. 삭제할 내용·병합 대상과 선택 범위를 보호하며 구조 변경 뒤 핸들은 만료된다. 대상 칸을 먼저 read_document로 확인하라.', en: "This tool inserts and deletes table rows (plan_edits delete_paragraph deletes only body paragraphs). Edits a body table. Specify exactly one of cells, match+set, checkBoxes, backgrounds, insertRowAfter (+cells of the new row), deleteRow, insertColumnAfter, deleteColumn, merge, split, deleteTable. Rows/columns are 1-based; address merged cells by their first cell. cells replaces content; existing text requires overwrite:true. match+set selects a unique row by header/value. checkBoxes changes text/bullet □ to ☑. Does not fill/check cells overlapped by objects. backgrounds accepts #RRGGBB or none. Supports inserting/deleting rows/columns, rectangular merges, splitting to the original grid, and deleting tables. Protects deleted content, merge targets, and selection scope. Structural changes expire handles. Inspect target cells with read_document first." }),
     inputSchema: {
       type: 'object', additionalProperties: false, required: ['path', 'table'],
       properties: {
@@ -229,7 +229,7 @@ const EDIT_TOOLS: JsonObject[] = [
             column: { type: 'string', minLength: 1, maxLength: 1000, description: L({ ko: '첫 행의 머리글.', en: "Header in the first row." }) }, text: { type: 'string', maxLength: 20000, description: L({ ko: '칸의 새 전체 내용. 줄바꿈 없음.', en: "New entire cell text. No line breaks." }) } } },
         },
         overwrite: { type: 'boolean', description: L({ ko: 'cells·set과 함께. true면 이미 글이 있는 칸도 바꾼다. 사용자가 그 내용을 바꾸라고 했을 때만 준다.', en: "With cells/set. true permits replacing nonempty cells. Supply only when the user requested changing that content." }) },
-        insertRowAfter: { type: 'integer', minimum: 1, maximum: 10000, description: L({ ko: '이 행(1부터) 아래에 빈 행을 넣는다.', en: "Insert empty rows below this 1-based row." }) },
+        insertRowAfter: { type: 'integer', minimum: 1, maximum: 10000, description: L({ ko: '이 행(1부터) 아래에 빈 행을 넣는다. cells를 함께 주면 새 행(바로 다음 번호)을 채운다.', en: "Insert empty rows below this 1-based row. cells given with it fill the new rows, numbered from the next row." }) },
         count: { type: 'integer', minimum: 1, maximum: 20, description: L({ ko: 'insertRowAfter와 함께. 넣을 행 수. 기본값 1.', en: "With insertRowAfter. Number of rows to insert. Default: 1." }) },
         deleteRow: { type: 'integer', minimum: 1, maximum: 10000, description: L({ ko: '이 행(1부터)을 지운다.', en: "Delete this 1-based row." }) },
         insertColumnAfter: { type: 'integer', minimum: 1, maximum: 1000, description: L({ ko: '열 오른쪽에 빈 열 하나를 넣는다. 1부터.', en: "Insert one empty column to the right of this 1-based column." }) },
@@ -264,7 +264,8 @@ const EDIT_TOOLS: JsonObject[] = [
         caption: { type: 'string', minLength: 1, maxLength: 1000, description: L({ ko: '표 다음의 일반 문단에 넣을 설명(캡션 개체 아님). 줄바꿈 없음.', en: "Description in an ordinary paragraph after the table (not a caption object). No line breaks." }) },
       },
     },
-    annotations: { readOnlyHint: false, destructiveHint: false }, _meta: { ...sessionMeta(), 'dev.agentinterop/group': 'table', 'dev.agentinterop/keywords': TABLE_KEYWORDS },
+    // Its own group: a host puts a group into a request whole or not at all, and update_table alone fits where both do not.
+    annotations: { readOnlyHint: false, destructiveHint: false }, _meta: { ...sessionMeta(), 'dev.agentinterop/group': 'table_new', 'dev.agentinterop/keywords': TABLE_KEYWORDS },
   },
   {
     name: 'fill_fields', title: L({ ko: '한글 문서 누름틀 채우기', en: "Fill HWP document input fields" }),
@@ -605,10 +606,11 @@ export function validateToolInput(name: string, args: unknown): InputIssue | und
   if (name === 'replace_text' && ((input.occurrence === 'nth') !== (input.occurrenceIndex !== undefined)))
     return issue('occurrenceIndex', 'requires occurrence=nth', { occurrence: 'nth', occurrenceIndex: { minimum: 1 } });
   if (name === 'update_table') {
-    const modes = ['cells', 'checkBoxes', 'insertRowAfter', 'deleteRow', 'backgrounds', 'insertColumnAfter', 'deleteColumn', 'merge', 'split', 'deleteTable'].filter(key => input[key] !== undefined);
+    const modes = ['cells', 'checkBoxes', 'insertRowAfter', 'deleteRow', 'backgrounds', 'insertColumnAfter', 'deleteColumn', 'merge', 'split', 'deleteTable']
+      .filter(key => input[key] !== undefined && !(key === 'cells' && input.insertRowAfter !== undefined)); // cells given with insertRowAfter fill the new rows
     if (input.match !== undefined || input.set !== undefined) modes.push('match+set');
     const conflicts: InputIssue[] = [];
-    if (modes.length !== 1) conflicts.push(issue('$', 'exactly one table operation', ['cells', 'checkBoxes', 'match+set', 'insertRowAfter', 'deleteRow', 'backgrounds', 'insertColumnAfter', 'deleteColumn', 'merge', 'split', 'deleteTable']));
+    if (modes.length !== 1) conflicts.push(issue('$', 'exactly one table operation', ['cells', 'checkBoxes', 'match+set', 'insertRowAfter', 'insertRowAfter+cells', 'deleteRow', 'backgrounds', 'insertColumnAfter', 'deleteColumn', 'merge', 'split', 'deleteTable']));
     if ((input.match === undefined) !== (input.set === undefined)) conflicts.push(issue(input.match === undefined ? 'match' : 'set', 'required together', ['match', 'set']));
     if (input.count !== undefined && input.insertRowAfter === undefined) conflicts.push(issue('count', 'requires insertRowAfter', 'insertRowAfter'));
     if (input.overwrite !== undefined && input.cells === undefined && input.set === undefined) conflicts.push(issue('overwrite', 'requires cells or set', ['cells', 'set']));

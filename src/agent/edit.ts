@@ -18,7 +18,10 @@ import { REWRITE_DIFF_VERSION } from './rewrite-diff';
 import { fitFormats, fitReplacements, misleads, ownWords, paragraphFormats, type OwnWord, type ParagraphFormats, type Replacement } from './keptFormats';
 import { ownFormatNotice, ownFormatRefusal, type Unfit } from './formatRefusal';
 import { computeRewrite, type RewriteComputeRequest, type RewriteComputeResult } from './rewrite-compute';
-import { brokenSums, brokenSumsNotice } from './brokenSums';
+import { brokenSums, brokenSumsNotice, namedSums } from './brokenSums';
+import { newRowSums, outOfOrder, type NewCell } from './newRows';
+import { addRow, cellOf, tablePart, tablePartAdvice, type Around } from './tablePart';
+import { cellLines, moreLines, oneParagraphAdvice, writtenBreak, writtenBreakAdvice, type OneParagraphTool } from './writtenBreak';
 
 /**
  * Session-effect tools of the agent facade: edits of the shared working copy, never of the file.
@@ -80,7 +83,7 @@ export interface EditEnvironment {
   marks?: EditMarks;
 }
 
-const MAX_OBSERVATIONS = 256, MAX_COMMANDS = 500, MAX_CANDIDATES = 5, SNIPPET_RADIUS = 40, MAX_OPERATIONS = 20, MAX_INSERTED = 50, MAX_FIELDS = 100, MAX_CELLS = 100, MAX_NAMES = 30, MAX_LOG = 50, MAX_TABLE_ROWS = 50, MAX_TABLE_COLS = 20, MAX_NEW_ROWS = 20;
+const MAX_OBSERVATIONS = 256, MAX_COMMANDS = 500, MAX_CANDIDATES = 5, SNIPPET_RADIUS = 40, MAX_OPERATIONS = 20, MAX_INSERTED = 50, MAX_FIELDS = 100, MAX_CELLS = 100, MAX_NAMES = 30, MAX_LOG = 50, MAX_TABLE_ROWS = 50, MAX_TABLE_COLS = 20, MAX_NEW_ROWS = 20, MAX_CARRIED = 1000;
 export const addressKey = (address: BodyAddress): string => JSON.stringify([address.section, address.paragraph, address.cellPath ?? []]);
 const conversationOf = (caller: Caller): string => JSON.stringify([caller.pluginId, caller.conversationId]);
 export const PREVIEW_CHARS = 200;
@@ -193,6 +196,13 @@ type NextHandle = { handle: string; text: string; role: NextRole };
 interface Logged { sessionId: string; revision: number; tool: string; summary: string }
 // eslint-disable-next-line no-control-regex -- HWP text validation rejects control characters.
 const control = (value: unknown): boolean => typeof value !== 'string' || /[\u0000-\u001f\u007f]/.test(value);
+/** Refuses texts in which a line break is written as the two characters \\ and n; `old` are the texts that they replace. */
+const refuseWrittenBreak = (fail: Fail, tool: OneParagraphTool, at: (index: number) => string, texts: readonly string[], old: readonly string[] = []): void => {
+  const found = writtenBreak(texts, old);
+  if (!found) return;
+  const { message, suggestion } = oneParagraphAdvice(tool, at(found.index), found.place);
+  fail('INVALID_ARGUMENT', message, true, inputAt(at(found.index), { rule: 'written-line-break', suggestion }));
+};
 const record = (value: unknown): JsonObject => (value && typeof value === 'object' && !Array.isArray(value) ? value : {}) as JsonObject;
 const target = (address: BodyAddress): BodyAddress => ({ kind: 'body', section: address.section, paragraph: address.paragraph, ...(address.cellPath?.length ? { cellPath: address.cellPath } : {}) });
 
@@ -512,7 +522,7 @@ export class AgentEdits {
     };
     if (typeof find !== 'string' || !find.length || typeof replace !== 'string') return fail('INVALID_ARGUMENT', L({ ko: 'find는 비어 있지 않은 문자열, replace는 문자열이어야 한다.', en: "find must be a nonempty string; replace must be a string." }), true, inputAt(typeof find !== 'string' || !find.length ? 'find' : 'replace'));
     // eslint-disable-next-line no-control-regex -- HWP replacement text must exclude control characters.
-    if (/[\u0000-\u001f\u007f]/.test(replace)) return fail('INVALID_ARGUMENT', L({ ko: 'replace에 줄바꿈이나 제어문자를 넣을 수 없다. 한 문단 안의 문구만 바꾼다.', en: "replace cannot contain line breaks or control characters. Only phrases within one paragraph can be replaced." }), true, inputAt('replace', { rule: 'single paragraph text' }));
+    if (/[\u0000-\u001f\u007f]/.test(replace)) return fail('INVALID_ARGUMENT', L({ ko: 'replace에 줄바꿈이나 제어문자를 넣을 수 없다. 한 문단 안의 문구만 바꾼다.', en: "replace cannot contain line breaks or control characters. Only phrases within one paragraph can be replaced." }) + (/[\r\n]/.test(replace) ? ` ${moreLines('replace_text')}` : ''), true, inputAt('replace', { rule: 'single paragraph text', ...(/[\r\n]/.test(replace) ? { suggestion: moreLines('replace_text') } : {}) }));
     if (occurrence !== 'only' && occurrence !== 'all' && occurrence !== 'nth') return fail('INVALID_ARGUMENT', L({ ko: 'occurrence는 only, all, nth 중 하나다.', en: "occurrence must be only, all, or nth." }), true, inputAt('occurrence', { allowed: ['only', 'all', 'nth'] }));
     if ((occurrence === 'nth') !== (nth !== undefined)) return fail('INVALID_ARGUMENT', L({ ko: 'occurrenceIndex는 occurrence가 nth일 때만, 그리고 그때는 반드시 준다.', en: "occurrenceIndex is required with occurrence=nth and forbidden otherwise." }), true, inputAt('occurrenceIndex', { rule: 'requires occurrence=nth' }));
     if (within !== undefined && (typeof within !== 'string' || !within.startsWith(`${epoch.id}:`)))
@@ -550,14 +560,6 @@ export class AgentEdits {
       found = found.flatMap(match => { const picked = match.offsets.filter(() => ++seen === nth); return picked.length ? [{ ...match, offsets: picked }] : []; });
     }
     if (found.length > MAX_COMMANDS) return fail('LIMIT_EXCEEDED', LT({ ko: () => `한 번에 바꿀 수 있는 문단은 ${MAX_COMMANDS}개다. within으로 범위를 나눠라.`, en: () => `At most ${MAX_COMMANDS} paragraphs can be changed per call. Split the scope with within.` }), true, { limit: MAX_COMMANDS });
-    // Observation guard: every paragraph about to change must have been shown to the model exactly as it is now.
-    const shown = this.observations.shown(ctx.caller, ctx.observations, state);
-    const unseen = found.filter(match => !shown.get(addressKey(match.paragraph.address))?.has(match.paragraph.text));
-    if (unseen.length) {
-      const list = unseen.slice(0, MAX_CANDIDATES);
-      return fail('OBSERVATION_REQUIRED', L({ ko: '아직 적용되지 않았다. 바꾸려는 문단의 지금 내용을 아래에 보여 주었다. 요청과 맞으면 같은 호출을 다시 보내면 적용된다.', en: "Not applied yet. Current content of the target paragraphs is shown below. If it matches the request, send the same call again to apply." }), true,
-        { candidates: candidates(list), suggestion: observedRetrySuggestion() }, shownMeta(list));
-    }
     const needleLength = Array.from(find).length;
     const edits = found.map(match => {
       const source = Array.from(match.paragraph.text), parts: string[] = [];
@@ -566,6 +568,16 @@ export class AgentEdits {
       parts.push(source.slice(at).join(''));
       return { ...match, after: parts.join('') };
     }).filter(edit => edit.after !== edit.paragraph.text);
+    // The whole paragraph is judged: what stands around the new text tells a line break from a path.
+    for (const edit of edits) refuseWrittenBreak(fail, 'replace_text', () => 'replace', [edit.after], [edit.paragraph.text]);
+    // Observation guard: every paragraph about to change must have been shown to the model exactly as it is now.
+    const shown = this.observations.shown(ctx.caller, ctx.observations, state);
+    const unseen = found.filter(match => !shown.get(addressKey(match.paragraph.address))?.has(match.paragraph.text));
+    if (unseen.length) {
+      const list = unseen.slice(0, MAX_CANDIDATES);
+      return fail('OBSERVATION_REQUIRED', L({ ko: '아직 적용되지 않았다. 바꾸려는 문단의 지금 내용을 아래에 보여 주었다. 요청과 맞으면 같은 호출을 다시 보내면 적용된다.', en: "Not applied yet. Current content of the target paragraphs is shown below. If it matches the request, send the same call again to apply." }), true,
+        { candidates: candidates(list), suggestion: observedRetrySuggestion() }, shownMeta(list));
+    }
     const done = found.reduce((sum, match) => sum + match.offsets.length, 0);
     if (!edits.length) return { content: [{ type: 'text', text: LT({ ko: () => `"${find}"는 이미 같은 문구다. 바꾼 것이 없다.`, en: () => `"${find}" is already the same text. Nothing changed.` }) }], structuredContent: { ok: true, changed: [], replaced: 0, undoAvailable: false },
       _meta: receipt('no', { operationId: operation }) };
@@ -622,6 +634,11 @@ export class AgentEdits {
       const issue = likeIssue(index, value, expired ? 'current-handle' : 'supported-target', fact);
       return fail(code, issue.message, expired, issue.details);
     };
+    const markdownRow = (lines: readonly string[]): number => lines.findIndex(line => {
+      const value = line.trim();
+      return (value.startsWith('|') && value.endsWith('|') && (value.match(/\|/g)?.length ?? 0) >= 3)
+        || (value.includes('|') && value.includes('-') && /^[|\s:-]+$/.test(value));
+    });
     const operations: Operation[] = list.map((raw, index) => {
       const item = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}), action = item.action, target = item.target, at = `operations[${index}]`;
       if (action !== 'set' && action !== 'insert_after' && action !== 'insert_before' && action !== 'delete') return fail('INVALID_ARGUMENT', LT({ ko: () => `${at}.action은 set, insert_after, insert_before, delete 중 하나다.`, en: () => `${at}.action must be set, insert_after, insert_before, or delete.` }), true,
@@ -634,7 +651,7 @@ export class AgentEdits {
       if (action === 'set') {
         if (item.expectedText !== undefined && typeof item.expectedText !== 'string') return fail('INVALID_ARGUMENT', LT({ ko: () => `${at}.expectedText는 문자열이어야 한다.`, en: () => `${at}.expectedText must be a string.` }), true, inputAt(`${at}.expectedText`));
         if (item.paragraphs !== undefined || bad(item.text)) return fail('INVALID_ARGUMENT', LT({ ko: () => `${at}: set에는 줄바꿈 없는 text만 준다.`, en: () => `${at}: set accepts only text without line breaks.` }), true, inputAt(`${at}.${item.paragraphs !== undefined ? 'paragraphs' : 'text'}`,
-          typeof item.text === 'string' && item.paragraphs === undefined ? { suggestion: L({ ko: '화면 줄 수는 줄바꿈이 아니라 문장 길이로 맞추고 read_document(mode=layout)으로 추정 줄 수를 확인한다. 문단을 나누려면 set 뒤 insert_after의 paragraphs로 새 문단을 넣는다.', en: "Adjust onscreen line counts through sentence length, not line breaks; check estimated lines with read_document(mode=layout). To split paragraphs, use set followed by insert_after paragraphs." }) } : {}));
+          typeof item.text === 'string' && item.paragraphs === undefined ? { suggestion: cellLines(target) ?? L({ ko: '화면 줄 수는 줄바꿈이 아니라 문장 길이로 맞추고 read_document(mode=layout)으로 추정 줄 수를 확인한다. 문단을 나누려면 set 뒤 insert_after의 paragraphs로 새 문단을 넣는다.', en: "Adjust onscreen line counts through sentence length, not line breaks; check estimated lines with read_document(mode=layout). To split paragraphs, use set followed by insert_after paragraphs." }) } : {}));
         return { action, target, text: item.text as string, ...(item.expectedText !== undefined ? { expectedText: item.expectedText } : {}), ...style };
       }
       if (action === 'delete') {
@@ -647,12 +664,9 @@ export class AgentEdits {
         return fail('INVALID_ARGUMENT', LT({ ko: () => `${at}: 삽입에는 줄바꿈 없는 문자열 1~${MAX_INSERTED}개의 paragraphs만 준다. 문단마다 배열 항목 하나다.`, en: () => `${at}: insertion accepts only paragraphs containing 1–${MAX_INSERTED} strings without line breaks. One array item per paragraph.` }), true,
           inputAt(item.text !== undefined ? `${at}.text` : line >= 0 ? `${at}.paragraphs[${line}]` : `${at}.paragraphs`));
       }
-      const markdown = (lines as string[]).findIndex(line => {
-        const value = line.trim();
-        return (value.startsWith('|') && value.endsWith('|') && (value.match(/\|/g)?.length ?? 0) >= 3)
-          || (value.includes('|') && value.includes('-') && /^[|\s:-]+$/.test(value));
-      });
-      if (!source && markdown >= 0) return fail('INVALID_ARGUMENT', L({ ko: '삽입 문단에 Markdown 표 행을 넣을 수 없다. insert_table에 before 또는 after와 rows: [["열1", "열2"], ["값1", "값2"]]를 줘라. 제목 앞에 넣으려면 before에 그 제목 문단을 준다.', en: 'Inserted paragraphs cannot contain Markdown table rows. Call insert_table with before or after and rows: [["Column 1", "Column 2"], ["Value 1", "Value 2"]]. To insert before a heading, pass that heading paragraph as before.' }), true,
+      const markdown = markdownRow(lines as string[]);
+      // For a place inside a table the way to add a row is told below, once the table is known.
+      if (!source && markdown >= 0 && !tablePart(target) && !cellOf(target)) return fail('INVALID_ARGUMENT', L({ ko: '삽입 문단에 Markdown 표 행을 넣을 수 없다. insert_table에 before 또는 after와 rows: [["열1", "열2"], ["값1", "값2"]]를 줘라. 제목 앞에 넣으려면 before에 그 제목 문단을 준다.', en: 'Inserted paragraphs cannot contain Markdown table rows. Call insert_table with before or after and rows: [["Column 1", "Column 2"], ["Value 1", "Value 2"]]. To insert before a heading, pass that heading paragraph as before.' }), true,
         inputAt(`${at}.paragraphs[${markdown}]`));
       return { action, target, lines: lines as string[], like: item.like as string | undefined, ...style };
     });
@@ -679,12 +693,44 @@ export class AgentEdits {
       ? new Map((await this.env.api.query.formatting(epoch.path, { pages: [], runs: 'model' })).paragraphs.map(p => [p.nodePath, p]))
       : undefined;
     if (formats) await this.unchanged(state, epoch, fail);
+    const brokenText = (item: Operation, old: readonly string[] = []): { at: string; place: string } | undefined => {
+      const found = writtenBreak(item.action === 'set' ? [item.text!] : item.lines ?? [], old);
+      return found && { at: item.action === 'set' ? 'text' : `paragraphs[${found.index}]`, place: found.place };
+    };
+    const aboutTable = (item: Operation): boolean => !!tablePart(item.target) || (!!cellOf(item.target) && (!!brokenText(item) || markdownRow(item.lines ?? []) >= 0));
+    const tables = operations.some(aboutTable) ? await this.env.tables(epoch) : [];
+    if (tables.length) await this.unchanged(state, epoch, fail);
+    /** The body table with this number and the paragraph that holds it; nothing for a table the document does not have or that lies in another one. */
+    const around = (number: number): Around | undefined => {
+      const table = tables[number - 1];
+      if (!table || table.address.cellPath?.length) return undefined;
+      const host = all.findIndex(p => !p.address.cellPath?.length && p.address.section === table.address.section && p.address.paragraph === table.address.paragraph);
+      return { table, host: handles[host] };
+    };
     const resolved = operations.map((item, index) => {
       const paragraph = byHandle.get(item.target), root = !!paragraph && !paragraph.address.cellPath?.length;
-      if (!paragraph) return fail('HANDLE_EXPIRED', LT({ ko: () => `${item.target}은 본문이나 표 셀의 문단 핸들이 아니다. read_document가 준 문단 핸들을 써라.`, en: () => `${item.target} is not a body or table-cell paragraph handle. Use a paragraph handle from read_document.` }), true, inputAt(`operations[${index}].target`));
+      if (!paragraph) {
+        const named = tablePart(item.target), place = named && around(named.number);
+        const part = place && tablePartAdvice(item.target, item.action, item.lines, place, source?.tool === 'apply_draft');
+        return fail('HANDLE_EXPIRED', part?.message ?? LT({ ko: () => `${item.target}은 본문이나 표 셀의 문단 핸들이 아니다. read_document가 준 문단 핸들을 써라.`, en: () => `${item.target} is not a body or table-cell paragraph handle. Use a paragraph handle from read_document.` }), true,
+          inputAt(`operations[${index}].target`, part ? { rule: 'paragraph-handle', suggestion: part.suggestion } : {}));
+      }
       if (!root && source?.tool === 'apply_draft') return fail('UNSUPPORTED_TARGET', L({ ko: '초안 채택은 본문 문단 기준으로만 지원한다.', en: "Draft acceptance is supported only relative to body paragraphs." }), false, inputAt(`operations[${index}].target`));
       if (!root && !directCell(item.target, paragraph))
         return fail('UNSUPPORTED_TARGET', LT({ ko: () => `${item.target}: 글상자와 중첩 표 안은 편집하지 않는다.`, en: () => `${item.target}: text boxes and nested tables are not edited.` }), false, inputAt(`operations[${index}].target`));
+      const inside = cellOf(item.target), markdown = !source && inside ? markdownRow(item.lines ?? []) : -1;
+      if (inside && markdown >= 0) {
+        const way = addRow(inside.table, item.action === 'insert_before' ? inside.row - 1 : inside.row, around(inside.number)?.table);
+        return fail('INVALID_ARGUMENT', `${L({ ko: '삽입 문단에 Markdown 표 행을 넣을 수 없다.', en: 'Inserted paragraphs cannot contain Markdown table rows.' })} ${way}`, true, inputAt(`operations[${index}].paragraphs[${markdown}]`, { suggestion: way }));
+      }
+      const broken = brokenText(item, item.action === 'set' ? [paragraph.text] : []);
+      if (broken) {
+        if (source) refuseWrittenBreak(fail, 'apply_draft', () => 'paragraphs', item.lines!);
+        // The same break in other cells of the row: the text is a second row, not a second line of one cell.
+        const cells = new Set(operations.flatMap(other => { const cell = cellOf(other.target); return inside && cell?.table === inside.table && cell.row === inside.row && brokenText(other) ? [cell.col] : []; }));
+        const at = `operations[${index}].${broken.at}`, advice = writtenBreakAdvice(at, broken.place, item.target, item.action, cells.size > 1, inside && around(inside.number)?.table);
+        return fail('INVALID_ARGUMENT', advice.message, true, inputAt(at, { rule: 'written-line-break', suggestion: advice.suggestion }));
+      }
       if (item.like === undefined) return { ...item, paragraph, format: undefined };
       if (!root) return rejectLike(index, item.like, 'UNSUPPORTED_TARGET', LT({
         ko: () => `like는 본문 문단에 넣을 때만 받는다. ${item.target}는 표 칸 문단이다.`,
@@ -925,6 +971,65 @@ export class AgentEdits {
     } catch { return undefined; }
   }
 
+  /**
+   * After rows were added: the new handle of the table. Recorded as seen are the cells that the answer names (it gives their number
+   * without the spaces around it), the new ones, and the others that this conversation had seen in full before, so that the caller
+   * can go on without reading again.
+   */
+  private async nextTable(ctx: CallerContext, path: string, applied: Receipt, number: number, rows: { after: number; count: number },
+    old: Table, seen: (paragraph: Paragraph) => boolean | undefined, told: ReadonlyArray<{ row: number; col: number }>): Promise<{ handle: string; observed: JsonObject } | undefined> {
+    try {
+      const { state, epoch } = await this.env.open(path, ctx.caller);
+      const stable = (current: Pick<State, 'sessionId' | 'revision'>) => current.sessionId === applied.sessionId && current.revision === applied.revision;
+      if (!stable(state)) return undefined;
+      const snapshot = { ...epoch }, table = (await this.env.tables(epoch))[number - 1], handle = `${epoch.id}:t${number}`;
+      const current = await this.env.open(path, ctx.caller);
+      if (!table || !stable(current.state) || current.epoch.id !== snapshot.id || epoch.revision !== snapshot.revision) return undefined;
+      const { after, count } = rows, before = new Map(old.cells.map(cell => [`${cell.row}:${cell.col}`, cell]));
+      const known = (cell: Table['cells'][number]): number => {
+        if (told.some(item => item.row === cell.row && item.col === cell.col)) return 1;
+        if (cell.row >= after && cell.row < after + count) return 2;
+        const was = before.get(`${cell.row >= after + count ? cell.row - count : cell.row}:${cell.col}`)?.paragraphs;
+        return was?.length === cell.paragraphs.length && was.every((paragraph, index) => paragraph.text === cell.paragraphs[index].text && seen(paragraph) === true) ? 3 : 0;
+      };
+      const shown = table.cells.map(cell => ({ cell, order: known(cell) })).filter(item => item.order).sort((a, b) => a.order - b.order)
+        .flatMap(({ cell }) => cell.paragraphs.map((paragraph, index) => ({ handle: `${handle}:r${cell.row + 1}c${cell.col + 1}.p${index + 1}`, address: paragraph.address, text: paragraph.text })));
+      return { handle, observed: this.observations.record(ctx.caller, epoch, shown.slice(0, MAX_CARRIED)) };
+    } catch { return undefined; }
+  }
+
+  /** The cells given with insertRowAfter: only those of the new rows, numbered as they are once the rows exist. */
+  private newCells(list: unknown, table: Table, row: number, count: number, fail: Fail): NewCell[] {
+    if (!Array.isArray(list) || !list.length || list.length > MAX_CELLS) return fail('INVALID_ARGUMENT', LT({ ko: () => `cells는 1~${MAX_CELLS}개의 배열이어야 한다.`, en: () => `cells must be an array of 1–${MAX_CELLS} items.` }), true, inputAt('cells', { allowed: { minItems: 1, maxItems: MAX_CELLS } }));
+    const first = row + 1, last = row + count, shape = table.cells.filter(cell => cell.row === row - 1);
+    // The row above may be given along with its own text as it stands; that changes nothing.
+    const kept = (item: JsonObject): boolean => {
+      if (typeof item.row !== 'number' || typeof item.col !== 'number' || typeof item.text !== 'string' || (item.row >= first && item.row <= last)) return false;
+      const at = item.row > last ? item.row - count : item.row, col = item.col;
+      const cell = table.cells.find(other => other.row === at - 1 && other.col === col - 1), stands = cell?.paragraphs.map(paragraph => paragraph.text).join('\n');
+      return stands !== undefined && (item.text === stands || item.text === stands.trim());
+    };
+    const cells = list.map((raw, index) => ({ item: record(raw), index })).filter(({ item }) => !kept(item)).map(({ item, index }) => {
+      const at = `cells[${index}]`;
+      if (control(item.text)) return fail('INVALID_ARGUMENT', LT({ ko: () => `${at}.text는 줄바꿈 없는 문자열이다.`, en: () => `${at}.text must be a string without line breaks.` }) + (typeof item.text === 'string' && /[\r\n]/.test(item.text) ? ` ${moreLines('update_table')}` : ''), true, inputAt(`${at}.text`));
+      const place = typeof item.row === 'number' ? item.row : NaN; // the input schema has made sure of a number
+      if (!Number.isInteger(place) || place < first || place > last) return fail('INVALID_ARGUMENT', LT({
+        ko: () => `insertRowAfter와 함께 주는 cells는 새 행만 채운다. ${row}행 아래의 새 행은 ${count > 1 ? `${first}~${last}` : first}행이고 ${at}.row는 ${place}이다. 이미 있는 행은 행을 넣은 뒤 따로 고친다.`,
+        en: () => `cells given with insertRowAfter fill the new rows only. The new ${count > 1 ? `rows below row ${row} are rows ${first}–${last}` : `row below row ${row} is row ${first}`}, but ${at}.row is ${place}. Change existing rows in a separate call after adding the row.` }), true, inputAt(`${at}.row`, { rule: 'new rows only', allowed: { minimum: first, maximum: last } }));
+      const column = item.col;
+      if (typeof column !== 'number' || !Number.isInteger(column) || column < 1 || column > table.cols) return fail('INVALID_ARGUMENT', LT({ ko: () => `${at}.col은 1부터 ${table.cols}까지의 정수다. 이 표는 ${table.rows}행×${table.cols}열이다.`, en: () => `${at}.col must be an integer from 1 to ${table.cols}. This table has ${table.rows} rows × ${table.cols} columns.` }), true, inputAt(`${at}.col`, { rule: 'document-range', allowed: { minimum: 1, maximum: table.cols }, rows: table.rows, cols: table.cols }));
+      if (!shape.some(cell => cell.col === column - 1)) {
+        const cover = shape.find(cell => column - 1 > cell.col && column - 1 < cell.col + cell.colSpan);
+        return fail('INVALID_ARGUMENT', LT({ ko: () => `새 행은 ${row}행과 같은 모양이다. ${column}열은 ${cover ? `병합된 ${cover.col + 1}열 칸의 일부이므로 ${cover.col + 1}열에 준다` : '칸이 없다'}.`, en: () => `A new row has the shape of row ${row}. ${cover ? `Column ${column} is part of the merged cell in column ${cover.col + 1}; give column ${cover.col + 1}` : `There is no cell in column ${column}`}.` }), true, inputAt(`${at}.col`, { rule: 'merged-cell anchor', ...(cover ? { allowed: { col: cover.col + 1 } } : {}) }));
+      }
+      return { row: place, col: column, text: item.text as string, index };
+    });
+    const repeated = cells.findIndex((item, index) => cells.findIndex(other => other.row === item.row && other.col === item.col) !== index);
+    if (repeated >= 0) return fail('INVALID_ARGUMENT', L({ ko: '같은 칸을 두 번 지정했다.', en: "The same cell was specified twice." }), true, inputAt(`cells[${cells[repeated].index}]`, { rule: 'one value per cell' }));
+    refuseWrittenBreak(fail, 'update_table', index => `cells[${cells[index].index}].text`, cells.map(item => item.text));
+    return cells;
+  }
+
   private nextLines(handles: NextHandle[]): string { return `\n${handles.map(item => `[${item.handle}] ${item.text}`).join('\n')}`; }
 
   private failer(receipt: Receipter, operation: string): Fail {
@@ -936,7 +1041,9 @@ export class AgentEdits {
     const handles = await this.env.handles(epoch, all), byHandle = new Map(handles.map((handle, index) => [handle, all[index]]));
     const from = byHandle.get(args.from as string), to = byHandle.get(args.to as string);
     if (!from || !to || !(args.from as string).startsWith(`${epoch.id}:`) || !(args.to as string).startsWith(`${epoch.id}:`))
-      return fail('HANDLE_EXPIRED', L({ ko: '본문 범위 핸들을 다시 읽어라.', en: "Reread the body range handles." }), true);
+      return fail('HANDLE_EXPIRED', [args.from, args.to].some(value => tablePart(value as string)?.table.startsWith(`${epoch.id}:`))
+        ? L({ ko: 'from과 to는 본문 문단 핸들(d…:p3)이다. 표 핸들은 받지 않는다. 표 안의 글은 update_table의 cells나 edit_paragraphs로 고친다.', en: 'from and to are handles of body paragraphs (d…:p3), not of tables. Change text in a table with cells of update_table or with edit_paragraphs.' })
+        : L({ ko: '본문 범위 핸들을 다시 읽어라.', en: "Reread the body range handles." }), true);
     if (from.address.cellPath?.length || to.address.cellPath?.length || from.address.section !== to.address.section || from.address.paragraph > to.address.paragraph)
       return fail('UNSUPPORTED_TARGET', L({ ko: '같은 구역의 순서대로 된 본문 문단 범위만 지원한다.', en: "Only ordered body paragraph ranges in the same section are supported." }), false);
     const section = from.address.section, root = all.filter(p => p.address.section === section && !p.address.cellPath?.length);
@@ -960,6 +1067,7 @@ export class AgentEdits {
     const source = range.filter(p => p.text !== ''), proposed = [...args.paragraphs as string[]];
     if (!source.length) return fail('UNSUPPORTED_TARGET', L({ ko: '서식 출처가 될 내용 문단이 없다.', en: "No content paragraph can serve as a formatting source." }), false);
     if (proposed.some(value => !value.trim() || control(value))) return fail('INVALID_ARGUMENT', L({ ko: '출력은 비어 있지 않고 제어 문자와 줄바꿈이 없는 논리 문단이어야 한다.', en: "Output must be nonempty logical paragraphs without control characters or line breaks." }), true);
+    refuseWrittenBreak(fail, 'rewrite_paragraphs', index => `paragraphs[${index}]`, proposed, source.map(p => p.text));
     const inputs = source.map(p => ({ handle: handleOf(p), text: p.text })), hints = structuredClone((args.splitHints ?? []) as unknown as RewriteSplitHint[]);
     const calculate = async (request: RewriteComputeRequest): Promise<Extract<RewriteComputeResult, { ok: true }>> => {
       if (ctx.signal?.aborted) return fail('CANCELLED', L({ ko: '재작성이 취소됐다.', en: "Rewriting was cancelled." }), false);
@@ -1081,6 +1189,7 @@ export class AgentEdits {
       if (note.paragraphs.some(p => shown.get(noteParagraphKey(p.address as NoteAddress))?.get(p.text) !== true))
         return fail('OBSERVATION_REQUIRED', L({ ko: 'read_document(mode=notes)로 각주·미주 전체를 읽어야 한다. 검색 문맥이나 잘린 조회만으로 편집하지 않는다.', en: "Read the entire note with read_document(mode=notes). Search context or truncated reads are insufficient for editing." }), true);
       const text = args.text as string, after = paragraph.text + text;
+      refuseWrittenBreak(fail, 'edit_notes', () => 'text', [after], [paragraph.text]);
       commands = [
         { type: 'insertText', target: paragraph.address, offset: paragraph.length, text },
         // Native note offsets have differed around the first paragraph's auto-number/tab.
@@ -1265,6 +1374,7 @@ export class AgentEdits {
     const repeated = resolved.find((item, index) => resolved.findIndex(other => other.place === item.place) !== index);
     if (repeated) return fail('INVALID_ARGUMENT', L({ ko: '같은 누름틀을 두 번 지정했다.', en: "The same input field was specified twice." }), true, inputAt(repeated.at, { rule: 'one value per field' }));
     const fieldOf = (item: { place: number }) => all[item.place];
+    for (const item of resolved) refuseWrittenBreak(fail, 'fill_fields', () => item.at.replace(/field$/, 'value'), [item.value], [fieldOf(item).value]);
     // A field value has no offsets here, so its paragraph must be selected whole.
     for (const item of guard ? resolved : []) if (!fieldOf(item).address || !guard!.whole(fieldOf(item).address!)) return await this.outside(guard!, epoch, fail, LT({ ko: () => `누름틀 "${fieldOf(item).name}"은`, en: () => `Input field "${fieldOf(item).name}"` }));
     const shown = this.observations.shown(ctx.caller, ctx.observations, state);
@@ -1306,6 +1416,8 @@ export class AgentEdits {
     }
     if (args.headerRow !== undefined && typeof args.headerRow !== 'boolean') return fail('INVALID_ARGUMENT', L({ ko: 'headerRow는 true 또는 false다.', en: "headerRow must be true or false." }), true, inputAt('headerRow'));
     if (caption !== undefined && (control(caption) || !(caption as string).length)) return fail('INVALID_ARGUMENT', L({ ko: 'caption은 줄바꿈 없는 문자열이다.', en: "caption must be a string without line breaks." }), true, inputAt('caption'));
+    const given = [...(rows as string[][]).flatMap((row, r) => row.map((text, c) => ({ at: `rows[${r}][${c}]`, text }))), ...(caption === undefined ? [] : [{ at: 'caption', text: caption as string }])];
+    refuseWrittenBreak(fail, 'insert_table', index => given[index].at, given.map(item => item.text));
     if (typeof after !== 'string' || !after.startsWith(`${epoch.id}:`)) return fail('HANDLE_EXPIRED', LT({ ko: () => `${field}의 핸들이 지금 문서 상태의 것이 아니다. 다시 읽어 새 핸들을 써라. 제목 앞에 넣으려면 before에 그 제목 문단을 준다.`, en: () => `The ${field} handle does not belong to the current document state. Reread and use a fresh handle. To insert before a heading, pass that heading paragraph as before.` }), true, inputAt(field));
     const all = await this.env.api.query.paragraphs(epoch.path, { includeCells: true });
     await this.unchanged(state, epoch, fail);
@@ -1354,8 +1466,10 @@ export class AgentEdits {
   private async table(args: JsonObject, ctx: CallerContext, state: State, epoch: EditEpoch, receipt: Receipter, guard?: SelectionGuard): Promise<ToolResult> {
     const operation = operationId([state.path, 'update_table', args.table ?? null, args.cells ?? null, args.checkBoxes ?? null, args.match ?? null, args.set ?? null, args.insertRowAfter ?? null, args.count ?? null, args.deleteRow ?? null, args.backgrounds ?? null, args.insertColumnAfter ?? null, args.deleteColumn ?? null, args.merge ?? null, args.split ?? null, args.deleteTable ?? null]);
     const fail = this.failer(receipt, operation);
-    const modes = [args.cells !== undefined, args.match !== undefined || args.set !== undefined, ...['checkBoxes', 'insertRowAfter', 'deleteRow', 'backgrounds', 'insertColumnAfter', 'deleteColumn', 'merge', 'split', 'deleteTable'].map(key => args[key] !== undefined)].filter(Boolean).length;
-    if (modes !== 1 || (args.match === undefined) !== (args.set === undefined)) return fail('INVALID_ARGUMENT', L({ ko: '표 작업은 정확히 하나를 준다. 허용 필드는 update_table inputSchema를 확인하라. match와 set은 함께 준다.', en: "Specify exactly one table operation. See update_table inputSchema for allowed fields. Supply match and set together." }), true,
+    // The cells of new rows are part of adding them.
+    const fills = args.insertRowAfter !== undefined && args.cells !== undefined;
+    const modes = [args.cells !== undefined, args.match !== undefined || args.set !== undefined, ...['checkBoxes', 'insertRowAfter', 'deleteRow', 'backgrounds', 'insertColumnAfter', 'deleteColumn', 'merge', 'split', 'deleteTable'].map(key => args[key] !== undefined)].filter(Boolean).length - (fills ? 1 : 0);
+    if (modes !== 1 || (args.match === undefined) !== (args.set === undefined)) return fail('INVALID_ARGUMENT', L({ ko: '표 작업은 정확히 하나를 준다. 허용 필드는 update_table inputSchema를 확인하라. match와 set은 함께 준다. insertRowAfter에는 새 행의 cells를 함께 줄 수 있다.', en: "Specify exactly one table operation. See update_table inputSchema for allowed fields. Supply match and set together. insertRowAfter may take the cells of the new rows." }), true,
       inputAt('$', { rule: 'exactly one table operation' }));
     if (args.overwrite !== undefined && (typeof args.overwrite !== 'boolean' || (args.cells === undefined && args.set === undefined))) return fail('INVALID_ARGUMENT', L({ ko: 'overwrite는 cells나 set과 함께 주는 true 또는 false다.', en: "overwrite is true or false, supplied with cells or set." }), true, inputAt('overwrite'));
     const count = args.count ?? 1;
@@ -1560,6 +1674,11 @@ export class AgentEdits {
       // Rows change the table itself, so the paragraph that holds the table must be selected.
       if (guard && !guard.whole({ section: table.address.section, paragraph: table.address.paragraph })) return await this.outside(guard, epoch, fail, LT({ ko: () => `${handle}의 행은`, en: () => `Rows of ${handle}` }));
       observe(cells, remove);
+      const fill = fills ? this.newCells(args.cells, table, row, count, fail).filter(item => item.text) : []; // an empty text leaves the new cell empty
+      const order = outOfOrder(table, row, count, fill);
+      if (order) return fail('INVALID_ARGUMENT', order.message, true, inputAt(key, { rule: 'row-order', suggestion: order.suggestion }));
+      // A new row takes the place of the next one, so an object that floats over either would lie over it.
+      const covered = fill.length ? await requireUncovered(table.cells.filter(cell => cell.row === row - 1 || cell.row === row)) : [];
       if (remove) {
         // Removing a row removes whatever is anchored in its cells, and the engine does not refuse that. Ask the engine, with a dry run
         // that changes nothing, whether it would protect any paragraph of the row from a plain text rewrite; if so, keep the row.
@@ -1569,23 +1688,33 @@ export class AgentEdits {
         if (anchored) return fail('PROTECTED_CONTENT', LT({ ko: () => `${row}행의 칸에 누름틀·표·그림 같은 개체가 있어 지우지 않았다. 이 행은 사람이 화면에서 직접 지워야 한다.`, en: () => `Row ${row} contains input fields, tables, pictures, or other objects and was not deleted. A person must delete it directly onscreen.` }), false, inputAt(key));
       }
       const added = LT({ ko: () => `빈 행${count > 1 ? ` ${count}개` : ''}`, en: () => `empty row${count > 1 ? `s (${count})` : ''}` });
-      const changed = remove ? cells.map(cell => ({ handle: cellHandle(cell), before: clip(text(cell)), after: '' })) : [{ handle, before: '', after: LT({ ko: () => `${row}행 아래에 ${added}`, en: () => `${added} below row ${row}` }) }];
+      const written = fill.length ? `: ${fill.map(item => item.text).join(' | ')}` : '';
+      const changed = remove ? cells.map(cell => ({ handle: cellHandle(cell), before: clip(text(cell)), after: '' })) : [{ handle, before: '', after: clip(LT({ ko: () => `${row}행 아래에 ${fill.length ? `새 행${count > 1 ? ` ${count}개` : ''}` : added}${written}`, en: () => `${fill.length ? `${count > 1 ? `${count} new rows` : 'New row'}` : added} below row ${row}${written}` })) }];
       // Each new row goes right below the given row, so the rows stack in the order a list continues; every one copies that row's shape.
-      const commands: Command[] = remove ? [{ type: 'deleteTableRow', table: origin, row: row - 1 }] : Array.from({ length: count }, () => ({ type: 'insertTableRow' as const, table: origin, row: row - 1, below: true }));
+      const commands: Command[] = remove ? [{ type: 'deleteTableRow', table: origin, row: row - 1 }] : [...Array.from({ length: count }, () => ({ type: 'insertTableRow' as const, table: origin, row: row - 1, below: true })),
+        ...fill.map(item => ({ type: 'setCellText' as const, table: origin, row: item.row - 1, col: item.col - 1, text: item.text }))];
       const { applied, pages, meta } = await this.commit('update_table', ctx, state, epoch, receipt, operation, commands, changed,
         { structural: true, summary: remove ? LT({ ko: () => `표 ${row}행 지움`, en: () => `Delete table row ${row}` }) : LT({ ko: () => `표 ${row}행 아래에 행 ${count}개 넣음`, en: () => `Insert ${count} rows below table row ${row}` }), marks: [{ address: { section: origin.section, paragraph: origin.paragraph }, table: origin.control }] });
       guard?.kept(applied.revision);
-      return { content: [{ type: 'text', text: LT({ ko: () => `${remove ? `${row}행을 지웠다` : `${row}행 아래에 ${added}을 넣었다`}. 핸들이 바뀌었으니 계속 편집하려면 문서를 다시 읽어라.`, en: () => `${remove ? `Deleted row ${row}` : `Inserted ${added} below row ${row}`}. Handles changed; reread before continuing to edit.` }) + truncationNotice(changed.length, 20, pages.length) }],
-        structuredContent: { ok: true, changed: changed.slice(0, 20), rows: table.rows + (remove ? -1 : count), changedPages: pages.slice(0, 50), undoAvailable: applied.canUndo, handlesExpired: true }, _meta: meta };
+      const sums = fill.length ? newRowSums(table, row, count, fill, covered) : [];
+      const next = remove ? undefined : await this.nextTable(ctx, epoch.path, applied, Number(number[2]), { after: row, count }, table, seen, namedSums(sums));
+      const done = LT({
+        ko: () => remove ? `${row}행을 지웠다.` : fill.length ? `${row}행 아래에 새 행${count > 1 ? ` ${count}개(${row + 1}~${row + count}행)를` : `(${row + 1}행)을`} 넣고 칸 ${fill.length}개를 채웠다.` : `${row}행 아래에 ${added}을 넣었다.`,
+        en: () => remove ? `Deleted row ${row}.` : fill.length ? `Added ${count > 1 ? `${count} rows (rows ${row + 1}–${row + count})` : `a row (row ${row + 1})`} below row ${row} and filled ${fill.length} cells.` : `Inserted ${added} below row ${row}.` });
+      const after = next ? LT({ ko: () => ` 핸들이 바뀌었다. 이 표는 이제 ${next.handle}이고, 이 핸들로 바로 이어서 고칠 수 있다. 다른 곳을 고칠 때만 다시 읽는다.`, en: () => ` Handles changed. This table is now ${next.handle}; go on with that handle. Read again only before changing another place.` })
+        : LT({ ko: () => ' 핸들이 바뀌었으니 계속 편집하려면 문서를 다시 읽어라.', en: () => ' Handles changed; reread the document before continuing to edit.' });
+      return { content: [{ type: 'text', text: done + after + brokenSumsNotice(sums) + truncationNotice(changed.length, 20, pages.length) }],
+        structuredContent: { ok: true, changed: changed.slice(0, 20), rows: table.rows + (remove ? -1 : count), changedPages: pages.slice(0, 50), undoAvailable: applied.canUndo, handlesExpired: true, ...(next ? { next: { table: next.handle } } : {}) }, _meta: { ...meta, ...next?.observed } };
     }
 
     let wanted: Array<{ cell: Table['cells'][number]; text: string; at: string }>;
+    const breakAdvice = (value: unknown): string => typeof value === 'string' && /[\r\n]/.test(value) ? ` ${moreLines('update_table')}` : '';
     if (args.cells !== undefined) {
       const list = args.cells;
       if (!Array.isArray(list) || !list.length || list.length > MAX_CELLS) return fail('INVALID_ARGUMENT', LT({ ko: () => `cells는 1~${MAX_CELLS}개의 배열이어야 한다.`, en: () => `cells must be an array of 1–${MAX_CELLS} items.` }), true, inputAt('cells', { allowed: { minItems: 1, maxItems: MAX_CELLS } }));
       wanted = list.map((raw, index) => {
         const item = record(raw);
-        if (control(item.text)) return fail('INVALID_ARGUMENT', LT({ ko: () => `cells[${index}].text는 줄바꿈 없는 문자열이다.`, en: () => `cells[${index}].text must be a string without line breaks.` }), true, inputAt(`cells[${index}].text`));
+        if (control(item.text)) return fail('INVALID_ARGUMENT', LT({ ko: () => `cells[${index}].text는 줄바꿈 없는 문자열이다.`, en: () => `cells[${index}].text must be a string without line breaks.` }) + breakAdvice(item.text), true, inputAt(`cells[${index}].text`));
         return { cell: cellAt(position(item.row, table.rows, `cells[${index}].row`), position(item.col, table.cols, `cells[${index}].col`), `cells[${index}]`), text: item.text as string, at: `cells[${index}]` };
       });
     } else {
@@ -1611,13 +1740,14 @@ export class AgentEdits {
       const row = rows[0].row;
       wanted = list.map((raw, index) => {
         const item = record(raw);
-        if (control(item.text)) return fail('INVALID_ARGUMENT', LT({ ko: () => `set[${index}].text는 줄바꿈 없는 문자열이다.`, en: () => `set[${index}].text must be a string without line breaks.` }), true, inputAt(`set[${index}].text`));
+        if (control(item.text)) return fail('INVALID_ARGUMENT', LT({ ko: () => `set[${index}].text는 줄바꿈 없는 문자열이다.`, en: () => `set[${index}].text must be a string without line breaks.` }) + breakAdvice(item.text), true, inputAt(`set[${index}].text`));
         const col = column(item.column, `set[${index}].column`);
         return { cell: table.cells.find(cell => cell.row === row && cell.col === col)!, text: item.text as string, at: `set[${index}]` };
       });
       // The row was chosen by what the header and key cells say, so the model must have seen them.
       observe([...headers.filter(cell => cell.col === key || wanted.some(item => item.cell.col === cell.col)), rows[0]], false);
     }
+    for (const item of wanted) refuseWrittenBreak(fail, 'update_table', () => `${item.at}.text`, [item.text], [text(item.cell)]);
     const repeated = wanted.find((item, index) => wanted.findIndex(other => other.cell.index === item.cell.index) !== index);
     if (repeated) return fail('INVALID_ARGUMENT', L({ ko: '같은 칸을 두 번 지정했다.', en: "The same cell was specified twice." }), true, inputAt(repeated.at, { rule: 'one value per cell', cell: cellHandle(repeated.cell) }));
     const many = wanted.filter(item => item.cell.paragraphs.length !== 1);
